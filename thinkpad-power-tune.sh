@@ -8,6 +8,7 @@
 # Updated from  : /home/dsv/power-audit-fedora-20261210-074143.md
 # Updated from  : /home/dsv/power-audit-fedora-20261210-125946.md
 # Updated from  : /home/dsv/work/t14-power-tuning/power-audit-fedora-20261211-182355.md
+# Updated from  : /home/dsv/work/t14-power-tuning/power-audit-fedora-20261213-085346.md
 #
 # Usage:
 #   sudo ./thinkpad-power-tune.sh --apply [--with-bios] [--disable-ethernet-bios] [--disable-thunderbolt-bios] [--keep-bluetooth] [--aspm powersupersave|powersave] [--battery-brightness <10-100>]
@@ -365,8 +366,12 @@ ENFORCE_EPB="${enforce_epb}"
 BT_AUTO_OFF=${bt_auto_off}
 
 # Safe PCI devices to allow runtime PM auto on battery
-# Note: 0000:00:16.3 (CSME AMT KT Redirection / serial) is intentionally excluded;
-# it does not support runtime suspend and disabling AMTControl in BIOS removes it cleanly.
+# Notes:
+# - 0000:00:16.3 (CSME AMT KT Redirection / serial) is excluded; disabling AMTControl removes it.
+# - 0000:00:1f.6 (Intel I219-LM 8086:550a, e1000e) is intentionally excluded: runtime PM auto
+#   or wol=d / wakeup=disabled breaks e1000e S0ix power gating (GBE_PGD0_PG_STS=0 / CSE=0),
+#   blocking PC10 + S0i2 (~1W sleep drain). SmartPowerDownEnable=1 handles idle PHY power;
+#   pass --disable-ethernet-bios if you never use RJ45 Ethernet.
 PCI_AUTO_DEVS=(
     "0000:00:00.0"
     "0000:00:04.0"
@@ -374,7 +379,6 @@ PCI_AUTO_DEVS=(
     "0000:00:14.2"
     "0000:00:1f.0"
     "0000:00:1f.5"
-    "0000:00:1f.6"
     "0000:04:00.0"
     "0000:09:00.0"
 )
@@ -437,9 +441,10 @@ EOME
         fi
     fi
 
-    # Disable Wake-on-LAN & ACPI wakeup on unused Intel I219-LM Ethernet
-    [ -x "${ETHTOOL_BIN}" ] && [ -d /sys/class/net/enp0s31f6 ] && "${ETHTOOL_BIN}" -s enp0s31f6 wol d 2>/dev/null || true
-    [ -w /sys/bus/pci/devices/0000:00:1f.6/power/wakeup ] && echo disabled > /sys/bus/pci/devices/0000:00:1f.6/power/wakeup 2>/dev/null || true
+    # Note: Do NOT disable wol/wakeup on Intel I219-LM (0000:00:1f.6 / e1000e):
+    # On Meteor Lake (8086:550a), 'wol d' / power/wakeup=disabled prevents e1000e from
+    # power-gating GBE_PGD0_PG_STS & CSE_PGD0_PG_STS during s2idle, blocking PC10/S0i2.
+    # BIOS WakeOnLAN=Disable already prevents actual WoL wakeups.
 
     # Ensure Wi-Fi power save is active
     enable_wifi_powersave 2>/dev/null || true
@@ -643,17 +648,24 @@ options e1000e SmartPowerDownEnable=1
 options snd_hda_intel power_save=1 power_save_controller=Y
 EOF
 
-    # 3. udev rules (Ethernet WoL off + runtime PM for unused Ethernet & TBT NHI)
+    # 3. udev rules (shorten Thunderbolt NHI idle autosuspend delay)
+    # Note: 0000:00:1f.6 (e1000e I219-LM 8086:550a) is intentionally kept at stock
+    # power/control=on + wol=g + power/wakeup=enabled so s2idle enters S0i2.1 (~99% residency);
+    # BIOS WakeOnLAN=Disable already prevents unwanted WoL wakeups.
     log "Writing ${UDEV_FILE}..."
     cat > "$UDEV_FILE" <<EOF
-# ThinkPad T14 Gen 5: disable Wake-on-LAN and enable runtime PM on unused Intel I219-LM Ethernet
-ACTION=="add", SUBSYSTEM=="net", KERNEL=="enp0s31f6", RUN+="${ETHTOOL_BIN} -s enp0s31f6 wol d"
-ACTION=="add", SUBSYSTEM=="pci", KERNEL=="0000:00:1f.6", ATTR{power/control}="auto", ATTR{power/wakeup}="disabled"
-# Shorten Thunderbolt NHI (TDM0/TDM1) idle autosuspend delay from 15s to 2s
+# ThinkPad T14 Gen 5: shorten Thunderbolt NHI (TDM0/TDM1) idle autosuspend delay from 15s to 2s
 ACTION=="add", SUBSYSTEM=="pci", KERNEL=="0000:00:0d.2", ATTR{power/control}="auto", ATTR{power/autosuspend_delay_ms}="2000"
 ACTION=="add", SUBSYSTEM=="pci", KERNEL=="0000:00:0d.3", ATTR{power/control}="auto", ATTR{power/autosuspend_delay_ms}="2000"
 EOF
     udevadm control --reload-rules 2>/dev/null || true
+    rm -f /usr/lib/systemd/system-sleep/thinkpad-e1000e-s0ix
+    # Ensure live e1000e is in S0ix-compatible stock state immediately
+    [[ -w /sys/bus/pci/devices/0000:00:1f.6/power/control ]] && echo on > /sys/bus/pci/devices/0000:00:1f.6/power/control 2>/dev/null || true
+    if [[ -d /sys/class/net/enp0s31f6 && -x "$ETHTOOL_BIN" ]]; then
+        "$ETHTOOL_BIN" -s enp0s31f6 wol g 2>/dev/null || true
+    fi
+    [[ -w /sys/bus/pci/devices/0000:00:1f.6/power/wakeup ]] && echo enabled > /sys/bus/pci/devices/0000:00:1f.6/power/wakeup 2>/dev/null || true
     for tbt_dev in 0000:00:0d.2 0000:00:0d.3; do
         [[ -w "/sys/bus/pci/devices/${tbt_dev}/power/autosuspend_delay_ms" ]] && echo 2000 > "/sys/bus/pci/devices/${tbt_dev}/power/autosuspend_delay_ms" 2>/dev/null || true
     done
@@ -746,6 +758,18 @@ EOF
         fi
     done
 
+    # Switch Docker to on-demand socket activation when idle (eliminates ~16 wakeups/s from containerd)
+    if systemctl is-enabled docker.service >/dev/null 2>&1 && systemctl list-unit-files docker.socket 2>/dev/null | grep -q docker.socket; then
+        if ! pgrep -x containerd-shim >/dev/null 2>&1 && ! pgrep -f 'containerd-shim-runc' >/dev/null 2>&1; then
+            log "Switching docker.service to on-demand docker.socket activation (no running containers)..."
+            systemctl enable --now docker.socket >/dev/null 2>&1 || true
+            systemctl disable --now docker.service containerd.service >/dev/null 2>&1 || true
+            grep -qxF "docker.service" "$disabled_log" || echo "docker.service" >> "$disabled_log"
+        else
+            log "Keeping docker.service active (running containers detected)."
+        fi
+    fi
+
     # 7. Optional ThinkPad BIOS (thinklmi) changes
     if [[ $WITH_BIOS -eq 1 || $DISABLE_ETH_BIOS -eq 1 || $DISABLE_TBT_BIOS -eq 1 ]]; then
         declare -A effective_bios=()
@@ -814,7 +838,7 @@ revert_tuning() {
         log "Restored original ${PPD_CONF}."
     fi
 
-    rm -rf "$TUNED_BAL_DIR" "$TUNED_PS_DIR" "$MODPROBE_FILE" "$UDEV_FILE"
+    rm -rf "$TUNED_BAL_DIR" "$TUNED_PS_DIR" "$MODPROBE_FILE" "$UDEV_FILE" /usr/lib/systemd/system-sleep/thinkpad-e1000e-s0ix
     udevadm control --reload-rules 2>/dev/null || true
     log "Removed custom TuneD profiles, modprobe.d, and udev rules."
 

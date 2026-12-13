@@ -6,6 +6,7 @@
 # designed to be fed directly into an AI agent to generate a tailored tuning script.
 
 set -u
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 # ---------------------------------------------------------------------------
 # Defaults & Argument Parsing
@@ -79,7 +80,7 @@ if [[ ${EUID:-$(id -u)} -ne 0 && $NO_SUDO -eq 0 ]]; then
     fi
 fi
 
-HOSTNAME_SHORT="$(hostname -s 2>/dev/null || echo linux)"
+HOSTNAME_SHORT="$(hostname -s 2>/dev/null || uname -n 2>/dev/null | cut -d. -f1 || echo linux)"
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 if [[ -z "$OUTPUT_FILE" ]]; then
     OUTPUT_FILE="$(pwd)/power-audit-${HOSTNAME_SHORT}-${TIMESTAMP}.md"
@@ -127,7 +128,9 @@ run_as_user() {
         local uid
         uid="$(id -u "$SUDO_USER" 2>/dev/null || true)"
         if [[ -n "$uid" && -S "/run/user/${uid}/bus" ]]; then
-            sudo -u "$SUDO_USER" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" "$@"
+            sudo -u "$SUDO_USER" XDG_RUNTIME_DIR="/run/user/${uid}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${uid}/bus" "$@"
+        elif [[ -n "$uid" && -d "/run/user/${uid}" ]]; then
+            sudo -u "$SUDO_USER" XDG_RUNTIME_DIR="/run/user/${uid}" "$@"
         else
             sudo -u "$SUDO_USER" "$@"
         fi
@@ -146,7 +149,7 @@ install_dependencies() {
         return 0
     fi
 
-    # Map: command -> Fedora | Debian/Ubuntu | Arch package name
+    # Map: command -> Fedora | Debian/Ubuntu | Arch | openSUSE package name
     local -A CMD_FEDORA=(
         [lspci]="pciutils"
         [lsusb]="usbutils"
@@ -171,7 +174,7 @@ install_dependencies() {
         [dmidecode]="dmidecode"
         [edid-decode]="edid-decode"
         [cpupower]="linux-cpupower"
-        [turbostat]="linux-tools-common"
+        [turbostat]="linux-cpupower"
         [powertop]="powertop"
         [sensors]="lm-sensors"
         [upower]="upower"
@@ -192,16 +195,44 @@ install_dependencies() {
         [upower]="upower"
         [rfkill]="util-linux"
     )
+    local -A CMD_ZYPPER=(
+        [lspci]="pciutils"
+        [lsusb]="usbutils"
+        [iw]="iw"
+        [ethtool]="ethtool"
+        [nvme]="nvme-cli"
+        [dmidecode]="dmidecode"
+        [edid-decode]="edid-decode"
+        [cpupower]="cpupower"
+        [turbostat]="turbostat"
+        [powertop]="powertop"
+        [sensors]="sensors"
+        [upower]="upower"
+        [rfkill]="util-linux"
+    )
+
+    # Skip auto-install on immutable / declarative OSes
+    if [[ -f /run/ostree-booted ]] || [[ -d /nix/store && ! -x /usr/bin/apt-get && ! -x /usr/bin/dnf && ! -x /usr/bin/pacman && ! -x /usr/bin/zypper ]]; then
+        log "Immutable/declarative OS detected; skipping automatic package installation."
+        return 0
+    fi
 
     local pkg_mgr=""
     if command -v dnf >/dev/null 2>&1; then
         pkg_mgr="dnf"
     elif command -v apt-get >/dev/null 2>&1; then
         pkg_mgr="apt"
+        # Ubuntu packages cpupower/turbostat under linux-tools-common + linux-tools-<kver>
+        if grep -qiE '^(ID|ID_LIKE)=.*ubuntu' /etc/os-release 2>/dev/null; then
+            CMD_APT[cpupower]="linux-tools-common"
+            CMD_APT[turbostat]="linux-tools-common"
+        fi
     elif command -v pacman >/dev/null 2>&1; then
         pkg_mgr="pacman"
+    elif command -v zypper >/dev/null 2>&1; then
+        pkg_mgr="zypper"
     else
-        log "No supported package manager (dnf/apt/pacman) found; continuing with installed tools."
+        log "No supported package manager (dnf/apt/pacman/zypper) found; continuing with installed tools."
         return 0
     fi
 
@@ -213,10 +244,22 @@ install_dependencies() {
                 dnf)    pkg="${CMD_FEDORA[$cmd]}" ;;
                 apt)    pkg="${CMD_APT[$cmd]}" ;;
                 pacman) pkg="${CMD_PACMAN[$cmd]}" ;;
+                zypper) pkg="${CMD_ZYPPER[$cmd]}" ;;
             esac
             MISSING_PKGS["$pkg"]=1
         fi
     done
+
+    # On Ubuntu, if linux-tools-common is needed, also pull kernel-matching linux-tools
+    if [[ "$pkg_mgr" == "apt" && -n "${MISSING_PKGS[linux-tools-common]:-}" ]]; then
+        local krel
+        krel="$(uname -r)"
+        if apt-cache show "linux-tools-${krel}" >/dev/null 2>&1; then
+            MISSING_PKGS["linux-tools-${krel}"]=1
+        elif apt-cache show linux-tools-generic >/dev/null 2>&1; then
+            MISSING_PKGS["linux-tools-generic"]=1
+        fi
+    fi
 
     if [[ ${#MISSING_PKGS[@]} -eq 0 ]]; then
         log "All diagnostic dependencies are already installed."
@@ -235,6 +278,9 @@ install_dependencies() {
             ;;
         pacman)
             pacman -Sy --noconfirm --needed "${pkgs[@]}" >&2 || log "Warning: some packages could not be installed."
+            ;;
+        zypper)
+            zypper --non-interactive install --no-recommends "${pkgs[@]}" >&2 || log "Warning: some packages could not be installed."
             ;;
     esac
 }
@@ -320,6 +366,18 @@ section "1. System, OS, Kernel & Hardware Identity"
     echo "=== Kernel Command Line ==="
     cat /proc/cmdline 2>/dev/null || true
     echo
+    echo "=== Bootloader Detection ==="
+    if command -v grubby >/dev/null 2>&1; then
+        echo "grubby: present"
+    fi
+    if command -v kernelstub >/dev/null 2>&1; then
+        echo "kernelstub: present"
+    fi
+    for d in /boot/loader/entries /efi/loader/entries /boot/efi/loader/entries; do
+        [[ -d "$d" ]] && echo "systemd-boot entries: $d"
+    done
+    [[ -f /etc/default/grub ]] && echo "grub config: /etc/default/grub"
+    echo
     echo "=== Uptime & Load ==="
     uptime 2>/dev/null || true
     echo
@@ -342,21 +400,29 @@ section "2. Battery Health, Power Draw & Charge Thresholds"
         [[ -d "$bat" ]] || continue
         echo "=== $(basename "$bat") sysfs ==="
         for attr in manufacturer model_name technology status capacity capacity_level cycle_count \
-                    energy_full_design energy_full energy_now power_now voltage_min_design voltage_now \
+                    energy_full_design energy_full energy_now power_now \
+                    charge_full_design charge_full charge_now current_now \
+                    voltage_min_design voltage_now \
                     charge_control_start_threshold charge_control_end_threshold charge_behaviour; do
             [[ -r "$bat/$attr" ]] && printf "%-32s: %s\n" "$attr" "$(cat "$bat/$attr" 2>/dev/null)"
         done
-        if [[ -r "$bat/energy_full" && -r "$bat/energy_full_design" ]]; then
-            python3 - "$bat/energy_full" "$bat/energy_full_design" "$bat/power_now" <<'PY' 2>/dev/null || true
-import sys
-def rd(p):
-    try: return int(open(p).read().strip())
+        if [[ -r "$bat/energy_full" || -r "$bat/charge_full" ]]; then
+            python3 - "$bat" <<'PY' 2>/dev/null || true
+import os, sys
+bat = sys.argv[1]
+def rd(name):
+    try: return int(open(os.path.join(bat, name)).read().strip())
     except Exception: return None
-ef, ed, pw = rd(sys.argv[1]), rd(sys.argv[2]), rd(sys.argv[3])
+ef, ed, pw = rd("energy_full"), rd("energy_full_design"), rd("power_now")
+cf, cd, cur, vn = rd("charge_full"), rd("charge_full_design"), rd("current_now"), rd("voltage_now")
 if ef and ed:
     print(f"Computed Health                 : {ef/ed*100:.1f}% ({ef/1e6:.2f} Wh / {ed/1e6:.2f} Wh)")
+elif cf and cd:
+    print(f"Computed Health                 : {cf/cd*100:.1f}% ({cf/1e6:.2f} Ah / {cd/1e6:.2f} Ah)")
 if pw is not None:
     print(f"Instantaneous Discharge         : {pw/1e6:.2f} W")
+elif cur is not None and vn is not None:
+    print(f"Instantaneous Discharge         : {(cur * vn) / 1e12:.2f} W")
 PY
         fi
     done
@@ -533,8 +599,15 @@ subsection "4.3 S0ix / PMC Core Debugfs & Sleep States"
     for f in state mem_sleep disk; do
         [[ -r "/sys/power/$f" ]] && printf "%-12s: %s\n" "$f" "$(cat "/sys/power/$f" 2>/dev/null)"
     done
+    if [[ -d /sys/power/suspend_stats ]]; then
+        echo
+        echo "=== /sys/power/suspend_stats ==="
+        for f in /sys/power/suspend_stats/*; do
+            [[ -r "$f" ]] && printf "%-24s: %s\n" "$(basename "$f")" "$(cat "$f" 2>/dev/null)"
+        done
+    fi
     if [[ -d /sys/kernel/debug/pmc_core ]]; then
-        for f in slp_s0_residency_usec package_cstate_show substate_residencies ltr_show; do
+        for f in slp_s0_residency_usec package_cstate_show substate_residencies substate_requirements substate_live_status_registers substate_status_registers ltr_show; do
             if [[ -r "/sys/kernel/debug/pmc_core/$f" ]]; then
                 echo
                 echo "=== pmc_core/$f ==="
@@ -553,14 +626,18 @@ log "Collecting power management services, tuned, intel_lpmd, and desktop settin
 section "5. Power Daemons, Profiles & Existing Customizations"
 {
     echo "=== Relevant Services ==="
-    for svc in tuned tuned-ppd thermald intel_lpmd power-profiles-daemon tlp auto-cpufreq upower ModemManager bluetooth vmtoolsd vboxservice irqbalance; do
-        if systemctl list-unit-files "${svc}.service" 2>/dev/null | grep -q "${svc}.service"; then
-            printf "%-28s enabled=%-10s active=%s\n" \
-                "${svc}.service" \
-                "$(systemctl is-enabled "${svc}.service" 2>/dev/null || true)" \
-                "$(systemctl is-active "${svc}.service" 2>/dev/null || true)"
-        fi
-    done
+    if command -v systemctl >/dev/null 2>&1; then
+        for svc in tuned tuned-ppd thermald intel_lpmd power-profiles-daemon tlp auto-cpufreq upower ModemManager bluetooth vmtoolsd vboxservice irqbalance docker containerd; do
+            if systemctl list-unit-files "${svc}.service" 2>/dev/null | grep -q "${svc}.service"; then
+                printf "%-28s enabled=%-10s active=%s\n" \
+                    "${svc}.service" \
+                    "$(systemctl is-enabled "${svc}.service" 2>/dev/null || true)" \
+                    "$(systemctl is-active "${svc}.service" 2>/dev/null || true)"
+            fi
+        done
+    else
+        echo "(systemd not detected)"
+    fi
 
     if command -v tuned-adm >/dev/null 2>&1; then
         echo
@@ -575,6 +652,24 @@ section "5. Power Daemons, Profiles & Existing Customizations"
             echo "--- $f ---"
             cat "$f" 2>/dev/null || true
         done
+    fi
+
+    if command -v powerprofilesctl >/dev/null 2>&1; then
+        echo
+        echo "=== powerprofilesctl ==="
+        powerprofilesctl list 2>&1 || true
+    fi
+
+    if command -v tlp-stat >/dev/null 2>&1; then
+        echo
+        echo "=== tlp-stat -s ==="
+        tlp-stat -s 2>&1 || true
+    fi
+
+    if [[ -r /etc/auto-cpufreq.conf ]]; then
+        echo
+        echo "=== /etc/auto-cpufreq.conf ==="
+        cat /etc/auto-cpufreq.conf 2>/dev/null || true
     fi
 
     echo
@@ -858,6 +953,46 @@ section "9. Networking, Bluetooth & Audio"
     for p in /sys/module/snd_hda_intel/parameters/power_save /sys/module/snd_hda_intel/parameters/power_save_controller /sys/module/snd_sof_pci/parameters/*; do
         [[ -r "$p" ]] && printf "%-55s: %s\n" "$p" "$(cat "$p" 2>/dev/null)"
     done
+
+    echo
+    echo "=== Active ALSA PCM Streams ==="
+    active_pcm=0
+    for pcm in /proc/asound/card*/pcm*/sub*/status; do
+        [[ -r "$pcm" ]] || continue
+        if ! grep -qx 'closed' "$pcm" 2>/dev/null; then
+            active_pcm=1
+            echo "--- $pcm ---"
+            cat "$pcm" 2>/dev/null || true
+        fi
+    done
+    [[ $active_pcm -eq 0 ]] && echo "(all PCM streams closed)"
+
+    if command -v pw-top >/dev/null 2>&1; then
+        echo
+        echo "=== Active PipeWire Nodes (pw-top) ==="
+        pw_out="$(run_as_user pw-top -b -n 2 2>/dev/null | awk '/^S[[:space:]]+ID/{blk++; next} blk==2 && ($1=="R" || $1=="I")' || true)"
+        if [[ -n "$pw_out" ]]; then
+            echo "$pw_out"
+        else
+            echo "(no active PipeWire nodes or PipeWire unreachable)"
+        fi
+    fi
+
+    if command -v wpctl >/dev/null 2>&1; then
+        echo
+        echo "=== PipeWire Audio Streams (wpctl) ==="
+        wp_streams="$(run_as_user wpctl status 2>/dev/null | awk '/^Audio$/,/^Video$/' | awk '/Streams:/,/^$/' || true)"
+        if [[ -n "$wp_streams" ]]; then
+            echo "$wp_streams"
+            while IFS= read -r sid; do
+                [[ -n "$sid" ]] || continue
+                echo "--- wpctl inspect $sid ---"
+                run_as_user wpctl inspect "$sid" 2>/dev/null | grep -E 'application\.name|application\.process\.id|media\.name|node\.latency|node\.name|client\.api|stream\.is-live' || true
+            done < <(echo "$wp_streams" | grep -v '>' | grep -oE '^[[:space:]]+[0-9]+\.' | grep -oE '[0-9]+')
+        else
+            echo "(no PipeWire streams or WirePlumber unreachable)"
+        fi
+    fi
 } | code_block
 
 # ---------------------------------------------------------------------------
@@ -914,12 +1049,16 @@ section "11. Kernel Sysctls, Wakeup Sources, Thermals & Enabled Services"
 
     echo
     echo "=== Enabled Systemd Services ==="
-    systemctl list-unit-files --type=service --state=enabled --no-pager --no-legend 2>/dev/null | awk '{print $1}' | sort || true
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl list-unit-files --type=service --state=enabled --no-pager --no-legend 2>/dev/null | awk '{print $1}' | sort || true
+    else
+        echo "(systemd not detected)"
+    fi
 } | code_block
 
 # Fix file ownership when run under sudo
 if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
-    chown "${SUDO_USER}:${SUDO_USER}" "$OUTPUT_FILE" 2>/dev/null || true
+    chown "${SUDO_USER}:$(id -gn "$SUDO_USER" 2>/dev/null || echo "$SUDO_USER")" "$OUTPUT_FILE" 2>/dev/null || true
 fi
 
 log "Audit complete!"
