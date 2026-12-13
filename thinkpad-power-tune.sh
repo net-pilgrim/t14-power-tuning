@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
 #
 # thinkpad-power-tune.sh
-# Tailored, reversible battery-life tuning script for:
-#   Lenovo ThinkPad T14 Gen 5 (21MMS87P00) | Intel Core Ultra 5 135H | Fedora 45
+# Portable, reversible battery-life tuning script for Intel ThinkPad laptops
+# (tuned and verified on Lenovo ThinkPad T14 Gen 5 / Intel Core Ultra 5 135H).
 #
-# Generated from: /home/dsv/power-audit-fedora-20261209-222212.md
-# Updated from  : /home/dsv/power-audit-fedora-20261210-074143.md
-# Updated from  : /home/dsv/power-audit-fedora-20261210-125946.md
-# Updated from  : /home/dsv/work/t14-power-tuning/power-audit-fedora-20261211-182355.md
-# Updated from  : /home/dsv/work/t14-power-tuning/power-audit-fedora-20261213-085346.md
+# Supported distros:
+#   Fedora / RHEL / Alma / Rocky, Ubuntu / Debian / Pop!_OS,
+#   Arch / CachyOS / EndeavourOS / Manjaro, openSUSE, and other systemd Linux distros.
+#
+# Supported bootloaders (for pcie_aspm.policy):
+#   grubby, kernelstub, systemd-boot, and GRUB2 (update-grub / grub-mkconfig / grub2-mkconfig).
+#
+# Supported power stacks:
+#   - tuned + tuned-ppd (Fedora 41+, RHEL, or installed on any distro)
+#   - tuned standalone
+#   - power-profiles-daemon (Ubuntu/Debian/Arch/openSUSE GNOME/KDE) or bare systemd
+#     via udev AC/battery hook + systemd oneshot + sysctl.d
 #
 # Usage:
 #   sudo ./thinkpad-power-tune.sh --apply [--with-bios] [--disable-ethernet-bios] [--disable-thunderbolt-bios] [--keep-bluetooth] [--aspm powersupersave|powersave] [--battery-brightness <10-100>]
@@ -17,18 +24,22 @@
 #        ./thinkpad-power-tune.sh --status
 
 set -euo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
 
 BACKUP_DIR="/var/lib/thinkpad-power-tune/backup"
+HELPER_BIN="/usr/local/libexec/thinkpad-power-profile"
+HELPER_CONF="/etc/thinkpad-power-tune.conf"
 TUNED_BAL_DIR="/etc/tuned/profiles/thinkpad-battery-balanced"
 TUNED_PS_DIR="/etc/tuned/profiles/thinkpad-battery-powersave"
 MODPROBE_FILE="/etc/modprobe.d/99-thinkpad-power.conf"
 UDEV_FILE="/etc/udev/rules.d/99-thinkpad-power.rules"
-LPMD_CFG="/etc/intel_lpmd/intel_lpmd_config_F6_M170.xml"
+SYSCTL_FILE="/etc/sysctl.d/99-thinkpad-power.conf"
+SYSTEMD_SVC="/etc/systemd/system/thinkpad-power-tune.service"
 PPD_CONF="/etc/tuned/ppd.conf"
 
-ETHTOOL_BIN="$(command -v ethtool || echo /usr/bin/ethtool)"
-IW_BIN="$(command -v iw || echo /usr/bin/iw)"
-RFKILL_BIN="$(command -v rfkill || echo /usr/sbin/rfkill)"
+ETHTOOL_BIN="$(command -v ethtool || true)"
+IW_BIN="$(command -v iw || true)"
+RFKILL_BIN="$(command -v rfkill || true)"
 
 ACTION=""
 WITH_BIOS=0
@@ -77,7 +88,7 @@ Actions:
   --revert                  Restore all backed-up configs, services, and kernel args
   --status                  Show current live power & tuning state (no root required)
   --charge-mode <mode>      Switch battery charge thresholds:
-                              travel -> 95% start / 100% stop (max runtime ~43.3 Wh)
+                              travel -> 95% start / 100% stop (max runtime)
                               desk   -> 75% start / 80% stop  (battery longevity)
 
 Options for --apply:
@@ -178,28 +189,326 @@ backup_once() {
     fi
 }
 
+restorecon_if_available() {
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -RF "$@" 2>/dev/null || true
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Dynamic Hardware & Environment Discovery Helpers
+# ---------------------------------------------------------------------------
+detect_ac_online() {
+    local ps
+    for ps in /sys/class/power_supply/*; do
+        [[ -r "$ps/type" && -r "$ps/online" ]] || continue
+        if [[ "$(cat "$ps/type" 2>/dev/null)" == "Mains" ]]; then
+            cat "$ps/online" 2>/dev/null
+            return 0
+        fi
+    done
+    echo "unknown"
+}
+
+detect_battery_dir() {
+    local bat
+    for bat in /sys/class/power_supply/BAT*; do
+        [[ -d "$bat" ]] || continue
+        if [[ -r "$bat/charge_control_start_threshold" || -r "$bat/energy_now" || -r "$bat/charge_now" ]]; then
+            echo "$bat"
+            return 0
+        fi
+    done
+    echo "/sys/class/power_supply/BAT0"
+}
+
+detect_intel_drm_card() {
+    local card
+    for card in /sys/class/drm/card[0-9]; do
+        [[ -d "$card/gt/gt0" ]] || continue
+        if [[ "$(cat "$card/device/vendor" 2>/dev/null || true)" == "0x8086" ]]; then
+            echo "$card"
+            return 0
+        fi
+    done
+    echo ""
+}
+
+detect_backlight_dir() {
+    local bl
+    for bl in /sys/class/backlight/intel_backlight /sys/class/backlight/*; do
+        [[ -d "$bl" && -r "$bl/brightness" && -r "$bl/max_brightness" ]] || continue
+        echo "$bl"
+        return 0
+    done
+    echo ""
+}
+
+detect_e1000e_bdf() {
+    local d
+    for d in /sys/bus/pci/drivers/e1000e/*:*:*.*; do
+        [[ -d "$d" ]] || continue
+        basename "$d"
+        return 0
+    done
+    [[ -d /sys/bus/pci/devices/0000:00:1f.6 ]] && echo "0000:00:1f.6" || echo ""
+}
+
+detect_e1000e_netdev() {
+    local bdf
+    bdf="$(detect_e1000e_bdf)"
+    [[ -n "$bdf" ]] || return 0
+    local n
+    for n in "/sys/bus/pci/devices/${bdf}/net/"*; do
+        [[ -d "$n" ]] || continue
+        basename "$n"
+        return 0
+    done
+}
+
+detect_tbt_nhi_bdfs() {
+    local d found=0
+    for d in /sys/bus/pci/drivers/thunderbolt/*:*:*.*; do
+        [[ -d "$d" ]] || continue
+        basename "$d"
+        found=1
+    done
+    if [[ $found -eq 0 ]]; then
+        for d in 0000:00:0d.2 0000:00:0d.3; do
+            [[ -d "/sys/bus/pci/devices/${d}" ]] && echo "$d"
+        done
+    fi
+}
+
+detect_wifi_bdfs() {
+    local net dev
+    for net in /sys/class/net/*; do
+        [[ -d "$net/wireless" && -L "$net/device" ]] || continue
+        dev="$(basename "$(readlink -f "$net/device")")"
+        [[ "$dev" == *:*:*.* ]] && echo "$dev"
+    done | sort -u
+}
+
+detect_lpmd_cfg() {
+    local fam mod cfg
+    fam="$(awk -F: '/^cpu family/{gsub(/ /,"",$2); print $2; exit}' /proc/cpuinfo 2>/dev/null || true)"
+    mod="$(awk -F: '/^model[[:space:]]*:/{gsub(/ /,"",$2); print $2; exit}' /proc/cpuinfo 2>/dev/null || true)"
+    if [[ -n "$fam" && -n "$mod" && -f "/etc/intel_lpmd/intel_lpmd_config_F${fam}_M${mod}.xml" ]]; then
+        echo "/etc/intel_lpmd/intel_lpmd_config_F${fam}_M${mod}.xml"
+    elif [[ -f /etc/intel_lpmd/intel_lpmd_config.xml ]]; then
+        echo "/etc/intel_lpmd/intel_lpmd_config.xml"
+    else
+        echo ""
+    fi
+}
+
+detect_power_stack() {
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl list-unit-files tuned.service 2>/dev/null | grep -q 'tuned.service' && \
+           systemctl list-unit-files tuned-ppd.service 2>/dev/null | grep -q 'tuned-ppd.service'; then
+            echo "tuned-ppd"
+            return 0
+        elif systemctl list-unit-files tuned.service 2>/dev/null | grep -q 'tuned.service'; then
+            echo "tuned-only"
+            return 0
+        elif systemctl list-unit-files power-profiles-daemon.service 2>/dev/null | grep -q 'power-profiles-daemon.service'; then
+            echo "ppd"
+            return 0
+        fi
+    fi
+    echo "standalone"
+}
+
+# ---------------------------------------------------------------------------
+# Portable Kernel Command Line Management
+# Supports: grubby, kernelstub, systemd-boot, GRUB2 (Debian/Ubuntu/Arch/openSUSE)
+# ---------------------------------------------------------------------------
+set_kernel_arg() {
+    local key="$1"
+    local val="$2"
+    local arg="${key}=${val}"
+    local updated=0
+
+    if command -v grubby >/dev/null 2>&1; then
+        log "Setting kernel parameter ${arg} via grubby..."
+        grubby --update-kernel=ALL --remove-args="$key" >/dev/null 2>&1 || true
+        grubby --update-kernel=ALL --args="$arg"
+        updated=1
+    elif command -v kernelstub >/dev/null 2>&1; then
+        log "Setting kernel parameter ${arg} via kernelstub..."
+        kernelstub -d "${key}=powersupersave" >/dev/null 2>&1 || true
+        kernelstub -d "${key}=powersave" >/dev/null 2>&1 || true
+        kernelstub -d "${key}=default" >/dev/null 2>&1 || true
+        kernelstub -a "$arg"
+        updated=1
+    else
+        # Check systemd-boot loader entries / /etc/kernel/cmdline
+        local entry_dir=""
+        for d in /boot/loader/entries /efi/loader/entries /boot/efi/loader/entries; do
+            if [[ -d "$d" ]] && compgen -G "${d}/*.conf" >/dev/null 2>&1; then
+                entry_dir="$d"
+                break
+            fi
+        done
+
+        if [[ -n "$entry_dir" ]]; then
+            log "Setting kernel parameter ${arg} in systemd-boot entries (${entry_dir})..."
+            local f
+            for f in "${entry_dir}"/*.conf; do
+                [[ -f "$f" ]] || continue
+                backup_once "$f" "${BACKUP_DIR}/sdboot/$(basename "$f")"
+                sed -i -E "s/[[:space:]]+${key}=[^[:space:]]+//g" "$f"
+                if grep -q '^options[[:space:]]' "$f"; then
+                    sed -i -E "/^options[[:space:]]/ s|\$| ${arg}|" "$f"
+                fi
+            done
+            if [[ -f /etc/kernel/cmdline ]]; then
+                backup_once /etc/kernel/cmdline "${BACKUP_DIR}/kernel_cmdline"
+                sed -i -E "s/[[:space:]]*${key}=[^[:space:]]+//g; s/[[:space:]]+$//" /etc/kernel/cmdline
+                sed -i -E "1 s|\$| ${arg}|" /etc/kernel/cmdline
+            fi
+            updated=1
+        fi
+
+        if [[ -f /etc/default/grub ]]; then
+            log "Setting kernel parameter ${arg} in /etc/default/grub..."
+            backup_once /etc/default/grub "${BACKUP_DIR}/grub.default"
+            local grub_tmp
+            grub_tmp="$(mktemp)"
+            awk -v key="$key" -v arg="$arg" '
+                BEGIN { found = 0 }
+                /^GRUB_CMDLINE_LINUX_DEFAULT=/ {
+                    found = 1
+                    line = $0
+                    sub(/^GRUB_CMDLINE_LINUX_DEFAULT=/, "", line)
+                    q = substr(line, 1, 1)
+                    if (q == "\"" || q == "\047") {
+                        body = substr(line, 2)
+                        sub(q "[[:space:]]*$", "", body)
+                    } else {
+                        q = "\""
+                        body = line
+                    }
+                    gsub("(^|[[:space:]]+)" key "=[^[:space:]]+", "", body)
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", body)
+                    if (body != "") body = body " " arg; else body = arg
+                    print "GRUB_CMDLINE_LINUX_DEFAULT=" q body q
+                    next
+                }
+                { print }
+                END { if (!found) print "GRUB_CMDLINE_LINUX_DEFAULT=\"" arg "\"" }
+            ' /etc/default/grub > "$grub_tmp"
+            cat "$grub_tmp" > /etc/default/grub
+            rm -f "$grub_tmp"
+            if command -v update-grub >/dev/null 2>&1; then
+                update-grub >/dev/null 2>&1 || warn "update-grub reported an error; verify GRUB config."
+            elif command -v grub-mkconfig >/dev/null 2>&1 && [[ -d /boot/grub ]]; then
+                grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1 || warn "grub-mkconfig reported an error."
+            elif command -v grub2-mkconfig >/dev/null 2>&1 && [[ -d /boot/grub2 ]]; then
+                grub2-mkconfig -o /boot/grub2/grub.cfg >/dev/null 2>&1 || warn "grub2-mkconfig reported an error."
+            else
+                warn "Updated /etc/default/grub, but could not find update-grub/grub-mkconfig; regenerate GRUB config manually."
+            fi
+            updated=1
+        fi
+    fi
+
+    if [[ $updated -eq 0 ]]; then
+        warn "No supported bootloader tool (grubby/kernelstub/systemd-boot/GRUB) detected; add ${arg} to your kernel cmdline manually."
+    fi
+
+    # Apply live immediately if writable
+    if [[ "$key" == "pcie_aspm.policy" && -w /sys/module/pcie_aspm/parameters/policy ]]; then
+        echo "$val" > /sys/module/pcie_aspm/parameters/policy 2>/dev/null || true
+    fi
+}
+
+remove_kernel_arg() {
+    local key="$1"
+
+    if command -v grubby >/dev/null 2>&1; then
+        grubby --update-kernel=ALL --remove-args="$key" >/dev/null 2>&1 || true
+        log "Removed ${key} via grubby."
+    elif command -v kernelstub >/dev/null 2>&1; then
+        kernelstub -d "${key}=powersupersave" >/dev/null 2>&1 || true
+        kernelstub -d "${key}=powersave" >/dev/null 2>&1 || true
+        kernelstub -d "${key}=default" >/dev/null 2>&1 || true
+        log "Removed ${key} via kernelstub."
+    else
+        local entry_dir=""
+        for d in /boot/loader/entries /efi/loader/entries /boot/efi/loader/entries; do
+            if [[ -d "$d" ]] && compgen -G "${d}/*.conf" >/dev/null 2>&1; then
+                entry_dir="$d"
+                break
+            fi
+        done
+        if [[ -n "$entry_dir" ]]; then
+            local f
+            for f in "${entry_dir}"/*.conf; do
+                [[ -f "$f" ]] || continue
+                sed -i -E "s/[[:space:]]+${key}=[^[:space:]]+//g" "$f"
+            done
+            if [[ -f "${BACKUP_DIR}/kernel_cmdline" && -f /etc/kernel/cmdline ]]; then
+                cp -a "${BACKUP_DIR}/kernel_cmdline" /etc/kernel/cmdline
+            elif [[ -f /etc/kernel/cmdline ]]; then
+                sed -i -E "s/[[:space:]]*${key}=[^[:space:]]+//g; s/[[:space:]]+$//" /etc/kernel/cmdline
+            fi
+            log "Removed ${key} from systemd-boot entries."
+        fi
+        if [[ -f "${BACKUP_DIR}/grub.default" && -f /etc/default/grub ]]; then
+            cp -a "${BACKUP_DIR}/grub.default" /etc/default/grub
+            if command -v update-grub >/dev/null 2>&1; then
+                update-grub >/dev/null 2>&1 || true
+            elif command -v grub-mkconfig >/dev/null 2>&1 && [[ -d /boot/grub ]]; then
+                grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1 || true
+            elif command -v grub2-mkconfig >/dev/null 2>&1 && [[ -d /boot/grub2 ]]; then
+                grub2-mkconfig -o /boot/grub2/grub.cfg >/dev/null 2>&1 || true
+            fi
+            log "Restored original /etc/default/grub."
+        fi
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # Status View
 # ---------------------------------------------------------------------------
 show_status() {
-    echo "=== ThinkPad T14 Gen 5 Power Status ==="
-    local ac="unknown"
-    [[ -r /sys/class/power_supply/AC/online ]] && ac="$(cat /sys/class/power_supply/AC/online)"
+    echo "=== ThinkPad Power Status ==="
+    local ac bat_dir drm_card bl_dir eth_bdf lpmd_cfg stack
+    ac="$(detect_ac_online)"
+    bat_dir="$(detect_battery_dir)"
+    drm_card="$(detect_intel_drm_card)"
+    bl_dir="$(detect_backlight_dir)"
+    eth_bdf="$(detect_e1000e_bdf)"
+    lpmd_cfg="$(detect_lpmd_cfg)"
+    stack="$(detect_power_stack)"
+
+    echo "Power stack        : ${stack}"
     echo "Power source       : $([[ "$ac" == "1" ]] && echo "AC Online" || echo "On Battery")"
 
-    if [[ -r /sys/class/power_supply/BAT0/power_now ]]; then
-        local pw cap start end
-        pw="$(awk '{printf "%.2f W", $1/1000000}' /sys/class/power_supply/BAT0/power_now)"
-        cap="$(cat /sys/class/power_supply/BAT0/capacity 2>/dev/null || echo '?')"
-        start="$(cat /sys/class/power_supply/BAT0/charge_control_start_threshold 2>/dev/null || echo '?')"
-        end="$(cat /sys/class/power_supply/BAT0/charge_control_end_threshold 2>/dev/null || echo '?')"
-        echo "Battery            : ${cap}% | Draw: ${pw} | Thresholds: ${start}%-${end}%"
+    if [[ -d "$bat_dir" ]]; then
+        local pw="?" cap start end
+        if [[ -r "$bat_dir/power_now" ]]; then
+            pw="$(awk '{printf "%.2f W", $1/1000000}' "$bat_dir/power_now")"
+        elif [[ -r "$bat_dir/current_now" && -r "$bat_dir/voltage_now" ]]; then
+            pw="$(awk -v c="$(cat "$bat_dir/current_now")" -v v="$(cat "$bat_dir/voltage_now")" 'BEGIN {printf "%.2f W", (c*v)/1e12}')"
+        fi
+        cap="$(cat "$bat_dir/capacity" 2>/dev/null || echo '?')"
+        start="$(cat "$bat_dir/charge_control_start_threshold" 2>/dev/null || echo '?')"
+        end="$(cat "$bat_dir/charge_control_end_threshold" 2>/dev/null || echo '?')"
+        echo "Battery ($(basename "$bat_dir"))     : ${cap}% | Draw: ${pw} | Thresholds: ${start}%-${end}%"
     fi
 
     if command -v tuned-adm >/dev/null 2>&1; then
         echo "TuneD profile      : $(tuned-adm active 2>/dev/null | sed 's/Current active profile: //' || echo '(daemon unreachable)')"
+    elif command -v powerprofilesctl >/dev/null 2>&1; then
+        echo "PPD profile        : $(powerprofilesctl get 2>/dev/null || echo '(daemon unreachable)')"
     fi
-    echo "Platform profile   : $(cat /sys/class/platform-profile/platform-profile-0/profile 2>/dev/null || echo '?')"
+    if [[ -r /sys/class/platform-profile/platform-profile-0/profile ]]; then
+        echo "Platform profile   : $(cat /sys/class/platform-profile/platform-profile-0/profile 2>/dev/null || echo '?')"
+    elif [[ -r /sys/firmware/acpi/platform_profile ]]; then
+        echo "Platform profile   : $(cat /sys/firmware/acpi/platform_profile 2>/dev/null || echo '?')"
+    fi
     echo "CPU EPP / EPB      : $(cat /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference 2>/dev/null || echo '?') / $(cat /sys/devices/system/cpu/cpu0/power/energy_perf_bias 2>/dev/null || echo '?')"
     echo "CPU no_turbo       : $(cat /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null || echo '?')"
 
@@ -217,10 +526,10 @@ show_status() {
         echo "XFS xfssyncd       : $(cat /proc/sys/fs/xfs/xfssyncd_centisecs 2>/dev/null || echo '?') cs"
     fi
 
-    if [[ -r /sys/class/backlight/intel_backlight/brightness ]]; then
+    if [[ -n "$bl_dir" ]]; then
         local cur max pct
-        cur="$(cat /sys/class/backlight/intel_backlight/brightness)"
-        max="$(cat /sys/class/backlight/intel_backlight/max_brightness)"
+        cur="$(cat "$bl_dir/brightness")"
+        max="$(cat "$bl_dir/max_brightness")"
         pct="$(( cur * 100 / (max > 0 ? max : 1) ))"
         echo "Backlight          : ${pct}% (${cur}/${max})"
         if [[ "$ac" != "1" && $pct -gt 70 ]]; then
@@ -228,12 +537,12 @@ show_status() {
         fi
     fi
 
-    if [[ -r /sys/class/drm/card1/gt/gt0/rps_max_freq_mhz ]]; then
+    if [[ -n "$drm_card" && -r "${drm_card}/gt/gt0/rps_max_freq_mhz" ]]; then
         local g0max g0boost g1max
-        g0max="$(cat /sys/class/drm/card1/gt/gt0/rps_max_freq_mhz 2>/dev/null || echo '?')"
-        g0boost="$(cat /sys/class/drm/card1/gt/gt0/rps_boost_freq_mhz 2>/dev/null || echo '?')"
-        g1max="$(cat /sys/class/drm/card1/gt/gt1/rps_max_freq_mhz 2>/dev/null || echo '?')"
-        echo "iGPU Freq Caps     : gt0 max=${g0max} MHz boost=${g0boost} MHz | gt1 max=${g1max} MHz"
+        g0max="$(cat "${drm_card}/gt/gt0/rps_max_freq_mhz" 2>/dev/null || echo '?')"
+        g0boost="$(cat "${drm_card}/gt/gt0/rps_boost_freq_mhz" 2>/dev/null || echo '?')"
+        g1max="$(cat "${drm_card}/gt/gt1/rps_max_freq_mhz" 2>/dev/null || echo '?')"
+        echo "iGPU Freq Caps     : $(basename "$drm_card") gt0 max=${g0max} MHz boost=${g0boost} MHz | gt1 max=${g1max} MHz"
     fi
 
     _pci_active_pct() {
@@ -244,25 +553,36 @@ show_status() {
         awk -v a="$a" -v s="$s" 'BEGIN { if (a+s > 0) printf "%.1f%%", (a*100.0)/(a+s); else printf "?" }'
     }
 
-    echo "Ethernet (00:1f.6) : ctrl=$(cat /sys/bus/pci/devices/0000:00:1f.6/power/control 2>/dev/null || echo '?') status=$(cat /sys/bus/pci/devices/0000:00:1f.6/power/runtime_status 2>/dev/null || echo '?') active=$(_pci_active_pct 0000:00:1f.6) wakeup=$(cat /sys/bus/pci/devices/0000:00:1f.6/power/wakeup 2>/dev/null || echo '?')"
-    echo "TBT DMA  (00:0d.2) : ctrl=$(cat /sys/bus/pci/devices/0000:00:0d.2/power/control 2>/dev/null || echo '?') status=$(cat /sys/bus/pci/devices/0000:00:0d.2/power/runtime_status 2>/dev/null || echo '?') active=$(_pci_active_pct 0000:00:0d.2) delay=$(cat /sys/bus/pci/devices/0000:00:0d.2/power/autosuspend_delay_ms 2>/dev/null || echo '?')ms"
-    echo "TBT DMA  (00:0d.3) : ctrl=$(cat /sys/bus/pci/devices/0000:00:0d.3/power/control 2>/dev/null || echo '?') status=$(cat /sys/bus/pci/devices/0000:00:0d.3/power/runtime_status 2>/dev/null || echo '?') active=$(_pci_active_pct 0000:00:0d.3) delay=$(cat /sys/bus/pci/devices/0000:00:0d.3/power/autosuspend_delay_ms 2>/dev/null || echo '?')ms"
-    echo "NVMe     (04:00.0) : ctrl=$(cat /sys/bus/pci/devices/0000:04:00.0/power/control 2>/dev/null || echo '?') status=$(cat /sys/bus/pci/devices/0000:04:00.0/power/runtime_status 2>/dev/null || echo '?')"
-    echo "Wi-Fi    (09:00.0) : ctrl=$(cat /sys/bus/pci/devices/0000:09:00.0/power/control 2>/dev/null || echo '?') iwlwifi.power_save=$(cat /sys/module/iwlwifi/parameters/power_save 2>/dev/null || echo '?') iwlmld.power_scheme=$(cat /sys/module/iwlmld/parameters/power_scheme 2>/dev/null || echo '?')"
-    if [[ -x "$RFKILL_BIN" ]]; then
+    if [[ -n "$eth_bdf" && -d "/sys/bus/pci/devices/${eth_bdf}" ]]; then
+        echo "Ethernet (${eth_bdf#0000:}) : ctrl=$(cat /sys/bus/pci/devices/${eth_bdf}/power/control 2>/dev/null || echo '?') status=$(cat /sys/bus/pci/devices/${eth_bdf}/power/runtime_status 2>/dev/null || echo '?') active=$(_pci_active_pct "$eth_bdf") wakeup=$(cat /sys/bus/pci/devices/${eth_bdf}/power/wakeup 2>/dev/null || echo '?')"
+    fi
+    local tbt
+    while IFS= read -r tbt; do
+        [[ -n "$tbt" ]] || continue
+        echo "TBT DMA  (${tbt#0000:}) : ctrl=$(cat /sys/bus/pci/devices/${tbt}/power/control 2>/dev/null || echo '?') status=$(cat /sys/bus/pci/devices/${tbt}/power/runtime_status 2>/dev/null || echo '?') active=$(_pci_active_pct "$tbt") delay=$(cat /sys/bus/pci/devices/${tbt}/power/autosuspend_delay_ms 2>/dev/null || echo '?')ms"
+    done < <(detect_tbt_nhi_bdfs)
+    local wifi_bdf
+    while IFS= read -r wifi_bdf; do
+        [[ -n "$wifi_bdf" ]] || continue
+        local ps_param=""
+        [[ -r /sys/module/iwlmld/parameters/power_scheme ]] && ps_param="iwlmld.power_scheme=$(cat /sys/module/iwlmld/parameters/power_scheme 2>/dev/null)"
+        [[ -z "$ps_param" && -r /sys/module/iwlmvm/parameters/power_scheme ]] && ps_param="iwlmvm.power_scheme=$(cat /sys/module/iwlmvm/parameters/power_scheme 2>/dev/null)"
+        echo "Wi-Fi    (${wifi_bdf#0000:}) : ctrl=$(cat /sys/bus/pci/devices/${wifi_bdf}/power/control 2>/dev/null || echo '?') iwlwifi.power_save=$(cat /sys/module/iwlwifi/parameters/power_save 2>/dev/null || echo '?') ${ps_param}"
+    done < <(detect_wifi_bdfs)
+    if [[ -n "$RFKILL_BIN" && -x "$RFKILL_BIN" ]]; then
         local bt_rf
         bt_rf="$("$RFKILL_BIN" -n -o TYPE,SOFT 2>/dev/null | awk '$1=="bluetooth"{print $2; exit}' || echo '?')"
         echo "Bluetooth rfkill   : ${bt_rf:-unknown}"
     fi
-    if [[ -r "$LPMD_CFG" ]]; then
+    if [[ -n "$lpmd_cfg" && -r "$lpmd_cfg" ]]; then
         local bdef pdef wlt_sum
-        bdef="$(grep -oE '<BalancedDef>[^<]+</BalancedDef>' "$LPMD_CFG" 2>/dev/null || echo '?')"
-        pdef="$(grep -oE '<PowersaverDef>[^<]+</PowersaverDef>' "$LPMD_CFG" 2>/dev/null || echo '?')"
+        bdef="$(grep -oE '<BalancedDef>[^<]+</BalancedDef>' "$lpmd_cfg" 2>/dev/null || echo '?')"
+        pdef="$(grep -oE '<PowersaverDef>[^<]+</PowersaverDef>' "$lpmd_cfg" 2>/dev/null || echo '?')"
         wlt_sum="$(awk '
             /<Name>/ { if ($0 ~ /WLT_/) { gsub(/.*<Name>[[:space:]]*|[[:space:]]*<\/Name>.*/, ""); name=$0 } }
             /<EPP>/  { if (name != "") { gsub(/[^0-9-]/, ""); epp=$0 } }
             /<EPB>/  { if (name != "") { gsub(/[^0-9-]/, ""); printf "%s=%s/%s ", name, epp, $0; name="" } }
-        ' "$LPMD_CFG" 2>/dev/null || true)"
+        ' "$lpmd_cfg" 2>/dev/null || true)"
         echo "intel_lpmd         : ${bdef} ${pdef}"
         [[ -n "$wlt_sum" ]] && echo "intel_lpmd WLT     : ${wlt_sum}"
     fi
@@ -270,7 +590,7 @@ show_status() {
         local irqb_en irqb_act
         irqb_en="$(systemctl is-enabled irqbalance.service 2>/dev/null || true)"
         irqb_act="$(systemctl is-active irqbalance.service 2>/dev/null || true)"
-        echo "irqbalance.service : enabled=${irqb_en:-unknown} active=${irqb_act:-unknown}"
+        echo "irqbalance.service : enabled=${irqb_en:-not-found} active=${irqb_act:-inactive}"
     fi
     if [[ -r /sys/kernel/debug/pmc_core/slp_s0_residency_usec ]]; then
         echo "S0ix slp_s0_usec   : $(cat /sys/kernel/debug/pmc_core/slp_s0_residency_usec 2>/dev/null || echo '?')"
@@ -312,15 +632,17 @@ show_status() {
 # ---------------------------------------------------------------------------
 set_charge_mode() {
     require_root
-    local bat="/sys/class/power_supply/BAT0"
-    [[ -d "$bat" ]] || { warn "BAT0 not found."; exit 1; }
+    local bat
+    bat="$(detect_battery_dir)"
+    [[ -d "$bat" ]] || { warn "Battery sysfs directory not found."; exit 1; }
+    [[ -w "$bat/charge_control_start_threshold" ]] || { warn "Battery charge thresholds not writable on ${bat}."; exit 1; }
 
     case "$CHARGE_MODE" in
         travel)
             # Raise end threshold first so start <= end invariant holds
             echo 100 > "$bat/charge_control_end_threshold"
             echo 95  > "$bat/charge_control_start_threshold"
-            log "Charge mode set to TRAVEL (95% start / 100% stop — full ~43.3 Wh capacity)."
+            log "Charge mode set to TRAVEL (95% start / 100% stop — full capacity)."
             ;;
         desk)
             # Lower start threshold first so start <= end invariant holds
@@ -336,200 +658,322 @@ set_charge_mode() {
 }
 
 # ---------------------------------------------------------------------------
-# Helper: Generate TuneD battery helper script
+# Install Shared Distro-Independent Runtime Helper (/usr/local/libexec/thinkpad-power-profile)
 # ---------------------------------------------------------------------------
-write_tuned_helper_script() {
-    local target="$1"
-    local pl1_uw="$2"
-    local pl2_uw="$3"
-    local gt0_cap_mhz="$4"
-    local gt1_cap_mhz="$5"
-    local bat_bright_pct="$6"
-    local enforce_epp="${7:-}"
-    local enforce_epb="${8:-}"
-    local bt_auto_off="${9:-1}"
+install_runtime_helper() {
+    mkdir -p "$(dirname "$HELPER_BIN")"
 
-    cat > "$target" <<EOF
-#!/usr/bin/bash
-. /usr/lib/tuned/functions
+    cat > "$HELPER_CONF" <<EOF
+# Managed by thinkpad-power-tune.sh
+BAT_BRIGHTNESS_PCT=${BAT_BRIGHTNESS_PCT}
+BT_AUTO_OFF=${BT_AUTO_OFF}
+EOF
+
+    cat > "$HELPER_BIN" <<'EOF'
+#!/usr/bin/env bash
+# Distro-independent runtime power helper for Intel ThinkPad laptops
+# Usage: thinkpad-power-profile start [balanced|powersave] | stop | auto
+set -u
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
+BAT_BRIGHTNESS_PCT=0
+BT_AUTO_OFF=1
+[ -r /etc/thinkpad-power-tune.conf ] && . /etc/thinkpad-power-tune.conf
 
 RAPL_PL1="/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw"
 RAPL_PL2="/sys/class/powercap/intel-rapl:0/constraint_1_power_limit_uw"
-GT0_DIR="/sys/class/drm/card1/gt/gt0"
-GT1_DIR="/sys/class/drm/card1/gt/gt1"
-BL_DIR="/sys/class/backlight/intel_backlight"
 BL_STATE="/run/thinkpad-power-tune.prev_brightness"
 BT_STATE="/run/thinkpad-power-tune.bt_blocked_by_us"
-BAT_BRIGHTNESS_PCT=${bat_bright_pct}
-ENFORCE_EPP="${enforce_epp}"
-ENFORCE_EPB="${enforce_epb}"
-BT_AUTO_OFF=${bt_auto_off}
 
-# Safe PCI devices to allow runtime PM auto on battery
-# Notes:
-# - 0000:00:16.3 (CSME AMT KT Redirection / serial) is excluded; disabling AMTControl removes it.
-# - 0000:00:1f.6 (Intel I219-LM 8086:550a, e1000e) is intentionally excluded: runtime PM auto
-#   or wol=d / wakeup=disabled breaks e1000e S0ix power gating (GBE_PGD0_PG_STS=0 / CSE=0),
-#   blocking PC10 + S0i2 (~1W sleep drain). SmartPowerDownEnable=1 handles idle PHY power;
-#   pass --disable-ethernet-bios if you never use RJ45 Ethernet.
-PCI_AUTO_DEVS=(
-    "0000:00:00.0"
-    "0000:00:04.0"
-    "0000:00:0a.0"
-    "0000:00:14.2"
-    "0000:00:1f.0"
-    "0000:00:1f.5"
-    "0000:04:00.0"
-    "0000:09:00.0"
-)
-
-start() {
-    # Cap Core Ultra 5 135H package power on battery (prevents 64W spikes & fan spinup)
-    [ -w "\$RAPL_PL1" ] && echo ${pl1_uw} > "\$RAPL_PL1" 2>/dev/null || true
-    [ -w "\$RAPL_PL2" ] && echo ${pl2_uw} > "\$RAPL_PL2" 2>/dev/null || true
-
-    # Cap Intel Arc iGPU (gt0) and media engine (gt1) boost/max clocks on battery
-    [ -w "\${GT0_DIR}/rps_max_freq_mhz" ] && echo ${gt0_cap_mhz} > "\${GT0_DIR}/rps_max_freq_mhz" 2>/dev/null || true
-    [ -w "\${GT0_DIR}/rps_boost_freq_mhz" ] && echo ${gt0_cap_mhz} > "\${GT0_DIR}/rps_boost_freq_mhz" 2>/dev/null || true
-    [ -w "\${GT1_DIR}/rps_max_freq_mhz" ] && echo ${gt1_cap_mhz} > "\${GT1_DIR}/rps_max_freq_mhz" 2>/dev/null || true
-    [ -w "\${GT1_DIR}/rps_boost_freq_mhz" ] && echo ${gt1_cap_mhz} > "\${GT1_DIR}/rps_boost_freq_mhz" 2>/dev/null || true
-
-    # Enable runtime PM on idle PCI endpoints
-    for dev in "\${PCI_AUTO_DEVS[@]}"; do
-        [ -w "/sys/bus/pci/devices/\${dev}/power/control" ] && echo auto > "/sys/bus/pci/devices/\${dev}/power/control" 2>/dev/null || true
+find_intel_drm_card() {
+    local c
+    for c in /sys/class/drm/card[0-9]; do
+        [ -d "$c/gt/gt0" ] || continue
+        if [ "$(cat "$c/device/vendor" 2>/dev/null || true)" = "0x8086" ]; then
+            echo "$c"
+            return 0
+        fi
     done
+    echo ""
+}
 
-    # Shorten Thunderbolt NHI (TDM0/TDM1) autosuspend delay from 15s to 2s on battery
-    for tbt_dev in 0000:00:0d.2 0000:00:0d.3; do
-        [ -w "/sys/bus/pci/devices/\${tbt_dev}/power/autosuspend_delay_ms" ] && echo 2000 > "/sys/bus/pci/devices/\${tbt_dev}/power/autosuspend_delay_ms" 2>/dev/null || true
+find_backlight_dir() {
+    local bl
+    for bl in /sys/class/backlight/intel_backlight /sys/class/backlight/*; do
+        [ -d "$bl" ] && [ -w "$bl/brightness" ] && [ -r "$bl/max_brightness" ] && { echo "$bl"; return 0; }
+    done
+    echo ""
+}
+
+is_ac_online() {
+    local ps
+    for ps in /sys/class/power_supply/*; do
+        [ -r "$ps/type" ] && [ -r "$ps/online" ] || continue
+        if [ "$(cat "$ps/type" 2>/dev/null)" = "Mains" ]; then
+            [ "$(cat "$ps/online" 2>/dev/null)" = "1" ] && return 0 || return 1
+        fi
+    done
+    return 1
+}
+
+set_wifi_powersave() {
+    local state="$1" # on | off
+    command -v iw >/dev/null 2>&1 || return 0
+    local net iface
+    for net in /sys/class/net/*; do
+        [ -d "$net/wireless" ] || continue
+        iface="$(basename "$net")"
+        iw dev "$iface" set power_save "$state" 2>/dev/null || true
+    done
+}
+
+# Enable runtime PM on safe PCI devices, explicitly skipping:
+# - e1000e (Intel I219-LM 8086:550a): runtime PM auto breaks S0ix (GBE_PGD0_PG_STS=0)
+# - serial / AMT KT Redirection (class 0x0700*): does not support runtime suspend
+# - display (class 0x03*) and audio (class 0x0403*): managed by i915/xe and SOF/HDA drivers
+enable_safe_pci_runtime_pm() {
+    local d drv cls
+    for d in /sys/bus/pci/devices/*:*:*.*; do
+        [ -w "$d/power/control" ] || continue
+        drv=""
+        [ -L "$d/driver" ] && drv="$(basename "$(readlink -f "$d/driver" 2>/dev/null)" 2>/dev/null || true)"
+        cls="$(cat "$d/class" 2>/dev/null || true)"
+        case "$drv" in
+            e1000e|serial|8250_pci) continue ;;
+        esac
+        case "$cls" in
+            0x0700*) continue ;;
+        esac
+        echo auto > "$d/power/control" 2>/dev/null || true
+    done
+}
+
+start_battery() {
+    local mode="${1:-balanced}"
+    local pl1 pl2 gt0_cap gt1_cap enforce_epp enforce_epb
+
+    if [ "$mode" = "powersave" ]; then
+        pl1=10000000; pl2=18000000
+        gt0_cap=1000; gt1_cap=600
+        enforce_epp="power"; enforce_epb="15"
+    else
+        pl1=15000000; pl2=28000000
+        gt0_cap=1400; gt1_cap=800
+        enforce_epp=""; enforce_epb=""
+    fi
+
+    # Cap Intel package power on battery (prevents 64W spikes & fan spinup)
+    [ -w "$RAPL_PL1" ] && echo "$pl1" > "$RAPL_PL1" 2>/dev/null || true
+    [ -w "$RAPL_PL2" ] && echo "$pl2" > "$RAPL_PL2" 2>/dev/null || true
+
+    # Cap Intel iGPU (gt0) and media engine (gt1) boost/max clocks on battery
+    local drm_card gt0_dir gt1_dir
+    drm_card="$(find_intel_drm_card)"
+    if [ -n "$drm_card" ]; then
+        gt0_dir="${drm_card}/gt/gt0"
+        gt1_dir="${drm_card}/gt/gt1"
+        [ -w "${gt0_dir}/rps_max_freq_mhz" ]   && echo "$gt0_cap" > "${gt0_dir}/rps_max_freq_mhz" 2>/dev/null || true
+        [ -w "${gt0_dir}/rps_boost_freq_mhz" ] && echo "$gt0_cap" > "${gt0_dir}/rps_boost_freq_mhz" 2>/dev/null || true
+        [ -w "${gt1_dir}/rps_max_freq_mhz" ]   && echo "$gt1_cap" > "${gt1_dir}/rps_max_freq_mhz" 2>/dev/null || true
+        [ -w "${gt1_dir}/rps_boost_freq_mhz" ] && echo "$gt1_cap" > "${gt1_dir}/rps_boost_freq_mhz" 2>/dev/null || true
+    fi
+
+    # Enable runtime PM on safe PCI endpoints (skips e1000e & serial/AMT)
+    enable_safe_pci_runtime_pm
+
+    # Shorten Thunderbolt NHI autosuspend delay from 15s to 2s on battery
+    local tbt
+    for tbt in /sys/bus/pci/drivers/thunderbolt/*:*:*.*; do
+        [ -w "${tbt}/power/autosuspend_delay_ms" ] && echo 2000 > "${tbt}/power/autosuspend_delay_ms" 2>/dev/null || true
     done
 
     # Unblock deep Package C-states (PC6/PC8/PC10) if Intel ME asserts a stuck sub-1ms LTR
-    # (e.g. PMC0:ME 0x88ff88ff / 261120 ns) while mei_me (0000:00:16.0) is already suspended
+    # while mei_me is already runtime-suspended
     if [ -r /sys/kernel/debug/pmc_core/ltr_show ] && [ -w /sys/kernel/debug/pmc_core/ltr_ignore ]; then
-        me_status="\$(cat /sys/bus/pci/devices/0000:00:16.0/power/runtime_status 2>/dev/null || echo active)"
-        if [ "\$me_status" = "suspended" ]; then
+        local me_dev me_status="active"
+        for me_dev in /sys/bus/pci/drivers/mei_me/*:*:*.*; do
+            [ -r "${me_dev}/power/runtime_status" ] && me_status="$(cat "${me_dev}/power/runtime_status" 2>/dev/null || echo active)"
+        done
+        if [ "$me_status" = "suspended" ]; then
             read -r me_idx me_ns me_ign <<EOME
-\$(awk '\$2 == "PMC0:ME" {
-    idx = \$1; ns = 0; ign = 0
+$(awk '$2 == "PMC0:ME" {
+    idx = $1; ns = 0; ign = 0
     for (i = 3; i <= NF; i++) {
-        if (\$i == "Non-Snoop(ns):" || \$i == "Snoop(ns):") {
-            v = \$(i+1) + 0
+        if ($i == "Non-Snoop(ns):" || $i == "Snoop(ns):") {
+            v = $(i+1) + 0
             if (v > 0 && (ns == 0 || v < ns)) ns = v
         }
-        if (\$i == "LTR_IGNORE:") ign = \$(i+1) + 0
+        if ($i == "LTR_IGNORE:") ign = $(i+1) + 0
     }
     printf "%s %d %d\n", idx, ns, ign
 }' /sys/kernel/debug/pmc_core/ltr_show 2>/dev/null || true)
 EOME
-            if [ -n "\${me_idx:-}" ] && [ "\${me_ns:-0}" -gt 0 ] && [ "\${me_ns:-0}" -lt 1000000 ] && [ "\${me_ign:-1}" -eq 0 ]; then
-                echo "\$me_idx" > /sys/kernel/debug/pmc_core/ltr_ignore 2>/dev/null || true
+            if [ -n "${me_idx:-}" ] && [ "${me_ns:-0}" -gt 0 ] && [ "${me_ns:-0}" -lt 1000000 ] && [ "${me_ign:-1}" -eq 0 ]; then
+                echo "$me_idx" > /sys/kernel/debug/pmc_core/ltr_ignore 2>/dev/null || true
             fi
         fi
     fi
 
     # Optional battery brightness cap (only lowers if brighter than cap; restores on AC)
-    if [ "\$BAT_BRIGHTNESS_PCT" -ge 10 ] && [ "\$BAT_BRIGHTNESS_PCT" -le 100 ] && [ -w "\${BL_DIR}/brightness" ] && [ -r "\${BL_DIR}/max_brightness" ]; then
-        cur_bl="\$(cat "\${BL_DIR}/brightness" 2>/dev/null || echo 0)"
-        max_bl="\$(cat "\${BL_DIR}/max_brightness" 2>/dev/null || echo 0)"
-        if [ "\$max_bl" -gt 0 ]; then
-            target_bl=\$(( max_bl * BAT_BRIGHTNESS_PCT / 100 ))
-            if [ "\$cur_bl" -gt "\$target_bl" ]; then
-                [ -f "\$BL_STATE" ] || echo "\$cur_bl" > "\$BL_STATE"
-                echo "\$target_bl" > "\${BL_DIR}/brightness" 2>/dev/null || true
+    local bl_dir
+    bl_dir="$(find_backlight_dir)"
+    if [ "${BAT_BRIGHTNESS_PCT:-0}" -ge 10 ] && [ "${BAT_BRIGHTNESS_PCT:-0}" -le 100 ] && [ -n "$bl_dir" ]; then
+        local cur_bl max_bl target_bl
+        cur_bl="$(cat "${bl_dir}/brightness" 2>/dev/null || echo 0)"
+        max_bl="$(cat "${bl_dir}/max_brightness" 2>/dev/null || echo 0)"
+        if [ "$max_bl" -gt 0 ]; then
+            target_bl=$(( max_bl * BAT_BRIGHTNESS_PCT / 100 ))
+            if [ "$cur_bl" -gt "$target_bl" ]; then
+                [ -f "$BL_STATE" ] || echo "$cur_bl" > "$BL_STATE"
+                echo "$target_bl" > "${bl_dir}/brightness" 2>/dev/null || true
             fi
         fi
     fi
 
-    # Note: Do NOT disable wol/wakeup on Intel I219-LM (0000:00:1f.6 / e1000e):
-    # On Meteor Lake (8086:550a), 'wol d' / power/wakeup=disabled prevents e1000e from
-    # power-gating GBE_PGD0_PG_STS & CSE_PGD0_PG_STS during s2idle, blocking PC10/S0i2.
-    # BIOS WakeOnLAN=Disable already prevents actual WoL wakeups.
+    # Ensure Wi-Fi power save is active on battery
+    set_wifi_powersave on
 
-    # Ensure Wi-Fi power save is active
-    enable_wifi_powersave 2>/dev/null || true
-    [ -x "${IW_BIN}" ] && [ -d /sys/class/net/wlp9s0f0 ] && "${IW_BIN}" dev wlp9s0f0 set power_save on 2>/dev/null || true
-
-    # Soft-block idle Bluetooth on battery (reduces BE200 combo radio/coex heat)
-    # ONLY if currently unblocked AND no Bluetooth device is connected.
-    if [ "\$BT_AUTO_OFF" -eq 1 ] && [ -x "${RFKILL_BIN}" ]; then
-        if "${RFKILL_BIN}" -n -o TYPE,SOFT 2>/dev/null | grep -q '^bluetooth[[:space:]]\+unblocked'; then
-            bt_connected=0
+    # Soft-block idle Bluetooth on battery ONLY if unblocked AND no BT device is connected
+    if [ "${BT_AUTO_OFF:-1}" -eq 1 ] && command -v rfkill >/dev/null 2>&1; then
+        if rfkill -n -o TYPE,SOFT 2>/dev/null | grep -q '^bluetooth[[:space:]]\+unblocked'; then
+            local bt_connected=0 conn
             for conn in /sys/class/bluetooth/hci*/hci*:*; do
-                if [ -e "\$conn" ]; then
+                if [ -e "$conn" ]; then
                     bt_connected=1
                     break
                 fi
             done
-            if [ "\$bt_connected" -eq 0 ] && command -v bluetoothctl >/dev/null 2>&1; then
+            if [ "$bt_connected" -eq 0 ] && command -v bluetoothctl >/dev/null 2>&1; then
                 if bluetoothctl devices Connected 2>/dev/null | grep -q '^Device '; then
                     bt_connected=1
                 fi
             fi
-            if [ "\$bt_connected" -eq 0 ]; then
-                "${RFKILL_BIN}" block bluetooth 2>/dev/null && touch "\$BT_STATE" || true
+            if [ "$bt_connected" -eq 0 ]; then
+                rfkill block bluetooth 2>/dev/null && touch "$BT_STATE" || true
             fi
         fi
     fi
 
-    # Re-assert profile EPP/EPB after intel_lpmd settles out of LPM_AUTO on profile switch
-    if [ -n "\$ENFORCE_EPP" ] || [ -n "\$ENFORCE_EPB" ]; then
+    # Re-assert powersave EPP/EPB after intel_lpmd settles on profile switch
+    if [ -n "$enforce_epp" ] || [ -n "$enforce_epb" ]; then
         sleep 1
-        if [ -n "\$ENFORCE_EPP" ]; then
+        local f
+        if [ -n "$enforce_epp" ]; then
             for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
-                [ -w "\$f" ] && echo "\$ENFORCE_EPP" > "\$f" 2>/dev/null || true
+                [ -w "$f" ] && echo "$enforce_epp" > "$f" 2>/dev/null || true
             done
         fi
-        if [ -n "\$ENFORCE_EPB" ]; then
+        if [ -n "$enforce_epb" ]; then
             for f in /sys/devices/system/cpu/cpu*/power/energy_perf_bias; do
-                [ -w "\$f" ] && echo "\$ENFORCE_EPB" > "\$f" 2>/dev/null || true
+                [ -w "$f" ] && echo "$enforce_epb" > "$f" 2>/dev/null || true
             done
         fi
     fi
+}
 
+stop_battery() {
+    # Restore stock 64W RAPL limits on AC
+    [ -w "$RAPL_PL1" ] && echo 64000000 > "$RAPL_PL1" 2>/dev/null || true
+    [ -w "$RAPL_PL2" ] && echo 64000000 > "$RAPL_PL2" 2>/dev/null || true
+
+    # Restore full Intel iGPU RP0 clocks
+    local drm_card gt0_dir gt1_dir gt0_rp0 gt1_rp0
+    drm_card="$(find_intel_drm_card)"
+    if [ -n "$drm_card" ]; then
+        gt0_dir="${drm_card}/gt/gt0"
+        gt1_dir="${drm_card}/gt/gt1"
+        if [ -r "${gt0_dir}/rps_RP0_freq_mhz" ]; then
+            gt0_rp0="$(cat "${gt0_dir}/rps_RP0_freq_mhz" 2>/dev/null || echo 2200)"
+            [ -w "${gt0_dir}/rps_max_freq_mhz" ]   && echo "$gt0_rp0" > "${gt0_dir}/rps_max_freq_mhz" 2>/dev/null || true
+            [ -w "${gt0_dir}/rps_boost_freq_mhz" ] && echo "$gt0_rp0" > "${gt0_dir}/rps_boost_freq_mhz" 2>/dev/null || true
+        fi
+        if [ -r "${gt1_dir}/rps_RP0_freq_mhz" ]; then
+            gt1_rp0="$(cat "${gt1_dir}/rps_RP0_freq_mhz" 2>/dev/null || echo 1300)"
+            [ -w "${gt1_dir}/rps_max_freq_mhz" ]   && echo "$gt1_rp0" > "${gt1_dir}/rps_max_freq_mhz" 2>/dev/null || true
+            [ -w "${gt1_dir}/rps_boost_freq_mhz" ] && echo "$gt1_rp0" > "${gt1_dir}/rps_boost_freq_mhz" 2>/dev/null || true
+        fi
+    fi
+
+    # Restore pre-cap backlight brightness if we lowered it
+    local bl_dir prev_bl
+    bl_dir="$(find_backlight_dir)"
+    if [ -f "$BL_STATE" ] && [ -n "$bl_dir" ]; then
+        prev_bl="$(cat "$BL_STATE" 2>/dev/null || true)"
+        [ -n "$prev_bl" ] && echo "$prev_bl" > "${bl_dir}/brightness" 2>/dev/null || true
+        rm -f "$BL_STATE"
+    fi
+
+    # Restore default 15s Thunderbolt NHI autosuspend delay on AC
+    local tbt
+    for tbt in /sys/bus/pci/drivers/thunderbolt/*:*:*.*; do
+        [ -w "${tbt}/power/autosuspend_delay_ms" ] && echo 15000 > "${tbt}/power/autosuspend_delay_ms" 2>/dev/null || true
+    done
+
+    # Restore Bluetooth if we soft-blocked it when entering battery mode
+    if [ -f "$BT_STATE" ] && command -v rfkill >/dev/null 2>&1; then
+        rfkill unblock bluetooth 2>/dev/null || true
+        rm -f "$BT_STATE"
+    fi
+
+    set_wifi_powersave off
+}
+
+case "${1:-auto}" in
+    start)
+        start_battery "${2:-balanced}"
+        ;;
+    stop)
+        stop_battery
+        ;;
+    auto)
+        if is_ac_online; then
+            stop_battery
+        else
+            mode="balanced"
+            if command -v powerprofilesctl >/dev/null 2>&1; then
+                [ "$(powerprofilesctl get 2>/dev/null || true)" = "power-saver" ] && mode="powersave"
+            fi
+            start_battery "$mode"
+        fi
+        ;;
+    *)
+        echo "Usage: $0 {start [balanced|powersave]|stop|auto}" >&2
+        exit 1
+        ;;
+esac
+exit 0
+EOF
+    chmod 755 "$HELPER_BIN"
+    restorecon_if_available "$HELPER_BIN" "$HELPER_CONF"
+}
+
+write_tuned_wrapper_script() {
+    local target="$1"
+    local mode="$2"
+    cat > "$target" <<EOF
+#!/usr/bin/env bash
+if [ -r /usr/lib/tuned/functions ]; then
+    . /usr/lib/tuned/functions
+fi
+
+start() {
+    "${HELPER_BIN}" start "${mode}"
     return 0
 }
 
 stop() {
-    # Restore stock 64W RAPL limits when leaving battery / switching to AC
-    [ -w "\$RAPL_PL1" ] && echo 64000000 > "\$RAPL_PL1" 2>/dev/null || true
-    [ -w "\$RAPL_PL2" ] && echo 64000000 > "\$RAPL_PL2" 2>/dev/null || true
-
-    # Restore full iGPU RP0 frequencies
-    if [ -r "\${GT0_DIR}/rps_RP0_freq_mhz" ]; then
-        gt0_rp0="\$(cat "\${GT0_DIR}/rps_RP0_freq_mhz" 2>/dev/null || echo 2200)"
-        [ -w "\${GT0_DIR}/rps_max_freq_mhz" ] && echo "\$gt0_rp0" > "\${GT0_DIR}/rps_max_freq_mhz" 2>/dev/null || true
-        [ -w "\${GT0_DIR}/rps_boost_freq_mhz" ] && echo "\$gt0_rp0" > "\${GT0_DIR}/rps_boost_freq_mhz" 2>/dev/null || true
-    fi
-    if [ -r "\${GT1_DIR}/rps_RP0_freq_mhz" ]; then
-        gt1_rp0="\$(cat "\${GT1_DIR}/rps_RP0_freq_mhz" 2>/dev/null || echo 1300)"
-        [ -w "\${GT1_DIR}/rps_max_freq_mhz" ] && echo "\$gt1_rp0" > "\${GT1_DIR}/rps_max_freq_mhz" 2>/dev/null || true
-        [ -w "\${GT1_DIR}/rps_boost_freq_mhz" ] && echo "\$gt1_rp0" > "\${GT1_DIR}/rps_boost_freq_mhz" 2>/dev/null || true
-    fi
-
-    # Restore pre-cap backlight brightness if we lowered it
-    if [ -f "\$BL_STATE" ] && [ -w "\${BL_DIR}/brightness" ]; then
-        prev_bl="\$(cat "\$BL_STATE" 2>/dev/null || true)"
-        [ -n "\$prev_bl" ] && echo "\$prev_bl" > "\${BL_DIR}/brightness" 2>/dev/null || true
-        rm -f "\$BL_STATE"
-    fi
-
-    # Restore default 15s Thunderbolt NHI autosuspend delay on AC
-    for tbt_dev in 0000:00:0d.2 0000:00:0d.3; do
-        [ -w "/sys/bus/pci/devices/\${tbt_dev}/power/autosuspend_delay_ms" ] && echo 15000 > "/sys/bus/pci/devices/\${tbt_dev}/power/autosuspend_delay_ms" 2>/dev/null || true
-    done
-
-    # Restore Bluetooth if we soft-blocked it when entering battery mode
-    if [ -f "\$BT_STATE" ] && [ -x "${RFKILL_BIN}" ]; then
-        "${RFKILL_BIN}" unblock bluetooth 2>/dev/null || true
-        rm -f "\$BT_STATE"
-    fi
-
-    disable_wifi_powersave 2>/dev/null || true
+    "${HELPER_BIN}" stop
     return 0
 }
 
-process "\$@"
+if declare -F process >/dev/null 2>&1; then
+    process "\$@"
+else
+    case "\${1:-}" in
+        start) start ;;
+        stop)  stop ;;
+    esac
+fi
 EOF
     chmod 755 "$target"
 }
@@ -553,13 +997,32 @@ apply_tuning() {
         fi
     fi
 
-    # 1. Custom TuneD battery profiles
-    log "Creating custom TuneD battery profiles (balanced + powersave)..."
-    mkdir -p "$TUNED_BAL_DIR" "$TUNED_PS_DIR"
+    local power_stack
+    power_stack="$(detect_power_stack)"
+    log "Detected power management stack: ${power_stack}"
 
-    cat > "${TUNED_BAL_DIR}/tuned.conf" <<'EOF'
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active tlp.service >/dev/null 2>&1; then
+        warn "tlp.service is active. TLP manages RAPL/PCI/sysctls itself; consider disabling TLP or reviewing overlap."
+    fi
+
+    # 1. Install shared distro-independent runtime battery helper
+    log "Installing portable runtime helper (${HELPER_BIN})..."
+    install_runtime_helper
+
+    # Conditional XFS sysctl line (only if XFS is present on this distro)
+    local xfs_sysctl_line=""
+    if [[ -w /proc/sys/fs/xfs/xfssyncd_centisecs ]]; then
+        xfs_sysctl_line="fs.xfs.xfssyncd_centisecs=6000"
+    fi
+
+    # Wire into detected power stack
+    if [[ "$power_stack" == "tuned-ppd" || "$power_stack" == "tuned-only" ]]; then
+        log "Creating custom TuneD battery profiles (balanced + powersave)..."
+        mkdir -p "$TUNED_BAL_DIR" "$TUNED_PS_DIR"
+
+        cat > "${TUNED_BAL_DIR}/tuned.conf" <<EOF
 [main]
-summary=ThinkPad T14 Gen 5 balanced profile optimized for battery life
+summary=ThinkPad balanced profile optimized for battery life
 include=balanced
 
 [acpi]
@@ -577,18 +1040,17 @@ timeout=1
 vm.dirty_writeback_centisecs=1500
 vm.dirty_expire_centisecs=6000
 vm.laptop_mode=5
-fs.xfs.xfssyncd_centisecs=6000
+${xfs_sysctl_line}
 kernel.nmi_watchdog=0
 
 [script]
-script=${i:PROFILE_DIR}/script.sh
+script=\${i:PROFILE_DIR}/script.sh
 EOF
-    # Balanced-on-battery: PL1=15W, PL2=28W, iGPU gt0<=1400MHz, gt1<=800MHz
-    write_tuned_helper_script "${TUNED_BAL_DIR}/script.sh" 15000000 28000000 1400 800 "$BAT_BRIGHTNESS_PCT" "" "" "$BT_AUTO_OFF"
+        write_tuned_wrapper_script "${TUNED_BAL_DIR}/script.sh" "balanced"
 
-    cat > "${TUNED_PS_DIR}/tuned.conf" <<'EOF'
+        cat > "${TUNED_PS_DIR}/tuned.conf" <<EOF
 [main]
-summary=ThinkPad T14 Gen 5 maximum battery-life profile
+summary=ThinkPad maximum battery-life profile
 include=powersave
 
 [acpi]
@@ -607,18 +1069,18 @@ timeout=1
 vm.dirty_writeback_centisecs=1500
 vm.dirty_expire_centisecs=6000
 vm.laptop_mode=5
-fs.xfs.xfssyncd_centisecs=6000
+${xfs_sysctl_line}
 kernel.nmi_watchdog=0
 
 [script]
-script=${i:PROFILE_DIR}/script.sh
+script=\${i:PROFILE_DIR}/script.sh
 EOF
-    # Power-saver: PL1=10W, PL2=18W, iGPU gt0<=1000MHz, gt1<=600MHz, enforce EPP=power / EPB=15
-    write_tuned_helper_script "${TUNED_PS_DIR}/script.sh" 10000000 18000000 1000 600 "$BAT_BRIGHTNESS_PCT" "power" "15" "$BT_AUTO_OFF"
+        write_tuned_wrapper_script "${TUNED_PS_DIR}/script.sh" "powersave"
+        restorecon_if_available "$TUNED_BAL_DIR" "$TUNED_PS_DIR"
 
-    # Wire profiles into /etc/tuned/ppd.conf
-    backup_once "$PPD_CONF" "${BACKUP_DIR}/ppd.conf"
-    cat > "$PPD_CONF" <<'EOF'
+        if [[ "$power_stack" == "tuned-ppd" ]]; then
+            backup_once "$PPD_CONF" "${BACKUP_DIR}/ppd.conf"
+            cat > "$PPD_CONF" <<'EOF'
 [main]
 # The default PPD profile
 default=balanced
@@ -635,63 +1097,109 @@ performance=throughput-performance
 # PPD = TuneD
 balanced=thinkpad-battery-balanced
 EOF
-    log "Updated ${PPD_CONF} (AC profiles untouched; battery uses custom ThinkPad profiles)."
+            restorecon_if_available "$PPD_CONF"
+            log "Updated ${PPD_CONF} (AC profiles untouched; battery uses custom ThinkPad profiles)."
+            # Clean up standalone artifacts if switching from non-tuned mode
+            rm -f "$SYSCTL_FILE" "$SYSTEMD_SVC"
+        fi
+    fi
+
+    if [[ "$power_stack" != "tuned-ppd" ]]; then
+        log "Configuring standalone sysctl + systemd/udev AC-battery automation (${power_stack})..."
+        cat > "$SYSCTL_FILE" <<EOF
+# ThinkPad battery-life sysctls (managed by thinkpad-power-tune.sh)
+vm.dirty_writeback_centisecs = 1500
+vm.dirty_expire_centisecs = 6000
+vm.laptop_mode = 5
+${xfs_sysctl_line}
+kernel.nmi_watchdog = 0
+EOF
+        sysctl --system >/dev/null 2>&1 || true
+
+        if command -v systemctl >/dev/null 2>&1; then
+            cat > "$SYSTEMD_SVC" <<EOF
+[Unit]
+Description=Apply ThinkPad battery power tuning based on AC/battery state
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=${HELPER_BIN} auto
+
+[Install]
+WantedBy=multi-user.target
+EOF
+            restorecon_if_available "$SYSCTL_FILE" "$SYSTEMD_SVC"
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            systemctl enable --now thinkpad-power-tune.service >/dev/null 2>&1 || true
+        else
+            "$HELPER_BIN" auto || true
+        fi
+    fi
 
     # 2. Kernel module options (Wi-Fi + Ethernet PHY Smart Power Down + Audio)
     log "Writing ${MODPROBE_FILE}..."
-    cat > "$MODPROBE_FILE" <<'EOF'
-# ThinkPad T14 Gen 5 battery-life module options
+    local wifi_scheme_line=""
+    if [[ -d /sys/module/iwlmld ]] || modinfo iwlmld >/dev/null 2>&1; then
+        wifi_scheme_line="# iwlmld supports 1=active, 2=balanced
+options iwlmld power_scheme=2"
+    elif [[ -d /sys/module/iwlmvm ]] || modinfo iwlmvm >/dev/null 2>&1; then
+        wifi_scheme_line="# iwlmvm supports 1=active, 2=balanced, 3=low-power
+options iwlmvm power_scheme=3"
+    fi
+
+    cat > "$MODPROBE_FILE" <<EOF
+# ThinkPad battery-life module options
 options iwlwifi power_save=1
-# Note: iwlmld supports 1=active, 2=balanced (no low-power=3 scheme in iwlmld)
-options iwlmld power_scheme=2
+${wifi_scheme_line}
 options e1000e SmartPowerDownEnable=1
 options snd_hda_intel power_save=1 power_save_controller=Y
 EOF
+    restorecon_if_available "$MODPROBE_FILE"
 
-    # 3. udev rules (shorten Thunderbolt NHI idle autosuspend delay)
-    # Note: 0000:00:1f.6 (e1000e I219-LM 8086:550a) is intentionally kept at stock
+    # 3. udev rules (portable Thunderbolt NHI autosuspend + optional AC/battery trigger)
+    # Note: Intel I219-LM (e1000e, 8086:550a) is intentionally kept at stock
     # power/control=on + wol=g + power/wakeup=enabled so s2idle enters S0i2.1 (~99% residency);
     # BIOS WakeOnLAN=Disable already prevents unwanted WoL wakeups.
     log "Writing ${UDEV_FILE}..."
-    cat > "$UDEV_FILE" <<EOF
-# ThinkPad T14 Gen 5: shorten Thunderbolt NHI (TDM0/TDM1) idle autosuspend delay from 15s to 2s
-ACTION=="add", SUBSYSTEM=="pci", KERNEL=="0000:00:0d.2", ATTR{power/control}="auto", ATTR{power/autosuspend_delay_ms}="2000"
-ACTION=="add", SUBSYSTEM=="pci", KERNEL=="0000:00:0d.3", ATTR{power/control}="auto", ATTR{power/autosuspend_delay_ms}="2000"
+    cat > "$UDEV_FILE" <<'EOF'
+# ThinkPad: shorten Thunderbolt NHI idle autosuspend delay from 15s to 2s
+ACTION=="add", SUBSYSTEM=="pci", DRIVER=="thunderbolt", ATTR{power/control}="auto", ATTR{power/autosuspend_delay_ms}="2000"
 EOF
+    if [[ "$power_stack" != "tuned-ppd" ]]; then
+        cat >> "$UDEV_FILE" <<EOF
+# Auto-apply battery/AC power profile when AC adapter is plugged or unplugged
+ACTION=="change", SUBSYSTEM=="power_supply", ATTR{type}=="Mains", RUN+="${HELPER_BIN} auto"
+EOF
+    fi
+    restorecon_if_available "$UDEV_FILE"
     udevadm control --reload-rules 2>/dev/null || true
     rm -f /usr/lib/systemd/system-sleep/thinkpad-e1000e-s0ix
+
     # Ensure live e1000e is in S0ix-compatible stock state immediately
-    [[ -w /sys/bus/pci/devices/0000:00:1f.6/power/control ]] && echo on > /sys/bus/pci/devices/0000:00:1f.6/power/control 2>/dev/null || true
-    if [[ -d /sys/class/net/enp0s31f6 && -x "$ETHTOOL_BIN" ]]; then
-        "$ETHTOOL_BIN" -s enp0s31f6 wol g 2>/dev/null || true
-    fi
-    [[ -w /sys/bus/pci/devices/0000:00:1f.6/power/wakeup ]] && echo enabled > /sys/bus/pci/devices/0000:00:1f.6/power/wakeup 2>/dev/null || true
-    for tbt_dev in 0000:00:0d.2 0000:00:0d.3; do
-        [[ -w "/sys/bus/pci/devices/${tbt_dev}/power/autosuspend_delay_ms" ]] && echo 2000 > "/sys/bus/pci/devices/${tbt_dev}/power/autosuspend_delay_ms" 2>/dev/null || true
-    done
-
-    # 4. PCIe ASPM kernel parameter
-    if command -v grubby >/dev/null 2>&1; then
-        log "Setting kernel parameter pcie_aspm.policy=${ASPM_POLICY} via grubby..."
-        grubby --update-kernel=ALL --remove-args="pcie_aspm.policy" >/dev/null 2>&1 || true
-        grubby --update-kernel=ALL --args="pcie_aspm.policy=${ASPM_POLICY}"
-        # Apply live immediately if writable
-        if [[ -w /sys/module/pcie_aspm/parameters/policy ]]; then
-            echo "$ASPM_POLICY" > /sys/module/pcie_aspm/parameters/policy 2>/dev/null || true
+    local eth_bdf eth_net tbt
+    eth_bdf="$(detect_e1000e_bdf)"
+    eth_net="$(detect_e1000e_netdev)"
+    if [[ -n "$eth_bdf" ]]; then
+        [[ -w "/sys/bus/pci/devices/${eth_bdf}/power/control" ]] && echo on > "/sys/bus/pci/devices/${eth_bdf}/power/control" 2>/dev/null || true
+        if [[ -n "$eth_net" && -n "$ETHTOOL_BIN" && -x "$ETHTOOL_BIN" ]]; then
+            "$ETHTOOL_BIN" -s "$eth_net" wol g 2>/dev/null || true
         fi
-    else
-        warn "grubby not found; add pcie_aspm.policy=${ASPM_POLICY} to kernel cmdline manually."
+        [[ -w "/sys/bus/pci/devices/${eth_bdf}/power/wakeup" ]] && echo enabled > "/sys/bus/pci/devices/${eth_bdf}/power/wakeup" 2>/dev/null || true
     fi
+    while IFS= read -r tbt; do
+        [[ -n "$tbt" && -w "/sys/bus/pci/devices/${tbt}/power/autosuspend_delay_ms" ]] && echo 2000 > "/sys/bus/pci/devices/${tbt}/power/autosuspend_delay_ms" 2>/dev/null || true
+    done < <(detect_tbt_nhi_bdfs)
 
-    # 5. Intel LPMD (Meteor Lake):
-    #   - Balanced   (BalancedDef=0)   : LPM_AUTO with tightened WLT EPP/EPB so bursty/sustained
-    #                                    loads stay power-biased instead of dropping to EPP=64/EPB=4
-    #   - Power Saver (PowersaverDef=-1): LPM_OFF so intel_lpmd does not override TuneD's
-    #                                    EPP=power (255) / EPB=power (15), while keeping all cores
-    #                                    available (avoids trapping tasks on 2x 700MHz LP E-cores)
-    if [[ -f "$LPMD_CFG" ]]; then
-        backup_once "$LPMD_CFG" "${BACKUP_DIR}/intel_lpmd_config_F6_M170.xml"
-        log "Tuning ${LPMD_CFG} (BalancedDef=0 with tighter WLT EPP/EPB; PowersaverDef=-1 so Power Saver EPP=power sticks)..."
+    # 4. PCIe ASPM kernel parameter (universal bootloader support)
+    set_kernel_arg "pcie_aspm.policy" "$ASPM_POLICY"
+
+    # 5. Intel LPMD (if installed on this distro)
+    local lpmd_cfg
+    lpmd_cfg="$(detect_lpmd_cfg)"
+    if [[ -n "$lpmd_cfg" && -f "$lpmd_cfg" ]]; then
+        backup_once "$lpmd_cfg" "${BACKUP_DIR}/$(basename "$lpmd_cfg")"
+        log "Tuning ${lpmd_cfg} (BalancedDef=0 with tighter WLT EPP/EPB; PowersaverDef=-1 so Power Saver EPP=power sticks)..."
         local lpmd_tmp
         lpmd_tmp="$(mktemp)"
         awk '
@@ -716,57 +1224,60 @@ EOF
                 else if (state == "WLT_BURSTY") sub(/<EPB>[^<]*<\/EPB>/, "<EPB> 8 </EPB>")
             }
             { print }
-        ' "$LPMD_CFG" > "$lpmd_tmp"
-        cat "$lpmd_tmp" > "$LPMD_CFG"
+        ' "$lpmd_cfg" > "$lpmd_tmp"
+        cat "$lpmd_tmp" > "$lpmd_cfg"
         rm -f "$lpmd_tmp"
-        systemctl restart intel_lpmd.service 2>/dev/null || true
+        command -v systemctl >/dev/null 2>&1 && systemctl restart intel_lpmd.service 2>/dev/null || true
     fi
 
     # 6. Disable unused bare-metal & unused storage services (recording which ones were enabled)
-    local disabled_log="${BACKUP_DIR}/disabled_services.txt"
-    touch "$disabled_log"
-    for svc in "${UNUSED_SERVICES[@]}"; do
-        if systemctl is-enabled "$svc" >/dev/null 2>&1; then
-            log "Disabling unused service: ${svc}"
-            systemctl disable --now "$svc" >/dev/null 2>&1 || true
-            grep -qxF "$svc" "$disabled_log" || echo "$svc" >> "$disabled_log"
-        fi
-    done
+    if command -v systemctl >/dev/null 2>&1; then
+        local disabled_log="${BACKUP_DIR}/disabled_services.txt"
+        touch "$disabled_log"
+        local svc
+        for svc in "${UNUSED_SERVICES[@]}"; do
+            if systemctl is-enabled "$svc" >/dev/null 2>&1; then
+                log "Disabling unused service: ${svc}"
+                systemctl disable --now "$svc" >/dev/null 2>&1 || true
+                grep -qxF "$svc" "$disabled_log" || echo "$svc" >> "$disabled_log"
+            fi
+        done
 
-    for svc in "${CONDITIONAL_STORAGE_SERVICES[@]}"; do
-        systemctl is-enabled "$svc" >/dev/null 2>&1 || continue
-        local in_use=0
-        case "$svc" in
-            stratisd.service)
-                [[ -d /dev/stratis ]] && [[ -n "$(ls -A /dev/stratis 2>/dev/null)" ]] && in_use=1
-                ;;
-            lvm2-monitor.service)
-                if command -v lvs >/dev/null 2>&1 && [[ -n "$(lvs --noheadings 2>/dev/null)" ]]; then
-                    in_use=1
-                fi
-                ;;
-            mdmonitor.service)
-                grep -qE '^md[0-9]+ :' /proc/mdstat 2>/dev/null && in_use=1
-                ;;
-        esac
-        if [[ $in_use -eq 0 ]]; then
-            log "Disabling unused storage daemon: ${svc}"
-            systemctl disable --now "$svc" >/dev/null 2>&1 || true
-            grep -qxF "$svc" "$disabled_log" || echo "$svc" >> "$disabled_log"
-        else
-            log "Keeping ${svc} (active storage volumes detected)."
-        fi
-    done
+        for svc in "${CONDITIONAL_STORAGE_SERVICES[@]}"; do
+            systemctl is-enabled "$svc" >/dev/null 2>&1 || continue
+            local in_use=0
+            case "$svc" in
+                stratisd.service)
+                    [[ -d /dev/stratis ]] && [[ -n "$(ls -A /dev/stratis 2>/dev/null)" ]] && in_use=1
+                    ;;
+                lvm2-monitor.service)
+                    if command -v lvs >/dev/null 2>&1 && [[ -n "$(lvs --noheadings 2>/dev/null)" ]]; then
+                        in_use=1
+                    fi
+                    ;;
+                mdmonitor.service)
+                    grep -qE '^md[0-9]+ :' /proc/mdstat 2>/dev/null && in_use=1
+                    ;;
+            esac
+            if [[ $in_use -eq 0 ]]; then
+                log "Disabling unused storage daemon: ${svc}"
+                systemctl disable --now "$svc" >/dev/null 2>&1 || true
+                grep -qxF "$svc" "$disabled_log" || echo "$svc" >> "$disabled_log"
+            else
+                log "Keeping ${svc} (active storage volumes detected)."
+            fi
+        done
 
-    # Switch Docker to on-demand socket activation when idle (eliminates ~16 wakeups/s from containerd)
-    if systemctl is-enabled docker.service >/dev/null 2>&1 && systemctl list-unit-files docker.socket 2>/dev/null | grep -q docker.socket; then
-        if ! pgrep -x containerd-shim >/dev/null 2>&1 && ! pgrep -f 'containerd-shim-runc' >/dev/null 2>&1; then
-            log "Switching docker.service to on-demand docker.socket activation (no running containers)..."
-            systemctl enable --now docker.socket >/dev/null 2>&1 || true
-            systemctl disable --now docker.service containerd.service >/dev/null 2>&1 || true
-            grep -qxF "docker.service" "$disabled_log" || echo "docker.service" >> "$disabled_log"
-        else
-            log "Keeping docker.service active (running containers detected)."
+        # Switch Docker to on-demand socket activation when idle (eliminates ~16 wakeups/s from containerd)
+        if systemctl is-enabled docker.service >/dev/null 2>&1 && systemctl list-unit-files docker.socket 2>/dev/null | grep -q docker.socket; then
+            if ! pgrep -x containerd-shim >/dev/null 2>&1 && ! pgrep -f 'containerd-shim-runc' >/dev/null 2>&1; then
+                log "Switching docker.service to on-demand docker.socket activation (no running containers)..."
+                systemctl enable --now docker.socket >/dev/null 2>&1 || true
+                systemctl disable --now docker.service containerd.service >/dev/null 2>&1 || true
+                grep -qxF "docker.service" "$disabled_log" || echo "docker.service" >> "$disabled_log"
+            else
+                log "Keeping docker.service active (running containers detected)."
+            fi
         fi
     fi
 
@@ -783,6 +1294,7 @@ EOF
 
         if [[ -d /sys/class/firmware-attributes/thinklmi/attributes ]]; then
             local bios_backup="${BACKUP_DIR}/thinklmi_orig.txt"
+            local attr
             for attr in "${!effective_bios[@]}"; do
                 local attr_path="/sys/class/firmware-attributes/thinklmi/attributes/${attr}/current_value"
                 [[ -w "$attr_path" ]] || { warn "Cannot write BIOS attribute ${attr} (skipped)."; continue; }
@@ -807,15 +1319,20 @@ EOF
         fi
     fi
 
-    # 8. Reload TuneD & TuneD-PPD so battery rules apply immediately
-    log "Restarting tuned and tuned-ppd..."
-    systemctl restart tuned.service tuned-ppd.service
+    # 8. Reload active power daemon so battery rules apply immediately
+    if [[ "$power_stack" == "tuned-ppd" ]]; then
+        log "Restarting tuned and tuned-ppd..."
+        systemctl restart tuned.service tuned-ppd.service
+    elif [[ "$power_stack" == "tuned-only" ]]; then
+        log "Restarting tuned..."
+        systemctl restart tuned.service || true
+    fi
 
     echo ""
-    log "Tuning applied successfully!"
-    echo "  - Reboot recommended so e1000e SmartPowerDownEnable=1, pcie_aspm.policy=${ASPM_POLICY}, and any BIOS changes take full effect."
+    log "Tuning applied successfully (power stack: ${power_stack})!"
+    echo "  - Reboot recommended so module options, pcie_aspm.policy=${ASPM_POLICY}, and any BIOS changes take full effect."
     if [[ $WITH_BIOS -eq 0 ]]; then
-        echo "  - Strongly recommended: re-run with '--apply --with-bios' to disable AMTControl (fixes PMC0:ME blocking PC6/PC8/PC10), AlwaysOnUSB, and WakeOnLAN."
+        echo "  - Strongly recommended: re-run with '--apply --with-bios' to disable AMTControl, AlwaysOnUSB, and WakeOnLAN."
     fi
     if [[ "$BAT_BRIGHTNESS_PCT" == "0" ]]; then
         echo "  - Tip: Lower screen brightness to 45-60% on battery (saves ~3-4W), or pass '--battery-brightness 50'."
@@ -838,22 +1355,48 @@ revert_tuning() {
         log "Restored original ${PPD_CONF}."
     fi
 
-    rm -rf "$TUNED_BAL_DIR" "$TUNED_PS_DIR" "$MODPROBE_FILE" "$UDEV_FILE" /usr/lib/systemd/system-sleep/thinkpad-e1000e-s0ix
+    if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files thinkpad-power-tune.service 2>/dev/null | grep -q thinkpad-power-tune.service; then
+        systemctl disable --now thinkpad-power-tune.service >/dev/null 2>&1 || true
+    fi
+
+    # Restore runtime state before removing helper
+    if [[ -x "$HELPER_BIN" ]]; then
+        "$HELPER_BIN" stop 2>/dev/null || true
+    else
+        [[ -w /sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw ]] && echo 64000000 > /sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw 2>/dev/null || true
+        [[ -w /sys/class/powercap/intel-rapl:0/constraint_1_power_limit_uw ]] && echo 64000000 > /sys/class/powercap/intel-rapl:0/constraint_1_power_limit_uw 2>/dev/null || true
+        local drm_card
+        drm_card="$(detect_intel_drm_card)"
+        if [[ -n "$drm_card" ]]; then
+            local gt rp0
+            for gt in gt0 gt1; do
+                [[ -r "${drm_card}/gt/${gt}/rps_RP0_freq_mhz" ]] || continue
+                rp0="$(cat "${drm_card}/gt/${gt}/rps_RP0_freq_mhz" 2>/dev/null || true)"
+                [[ -n "$rp0" ]] && echo "$rp0" > "${drm_card}/gt/${gt}/rps_max_freq_mhz" 2>/dev/null || true
+                [[ -n "$rp0" ]] && echo "$rp0" > "${drm_card}/gt/${gt}/rps_boost_freq_mhz" 2>/dev/null || true
+            done
+        fi
+    fi
+
+    rm -rf "$TUNED_BAL_DIR" "$TUNED_PS_DIR" "$MODPROBE_FILE" "$UDEV_FILE" \
+           "$SYSCTL_FILE" "$SYSTEMD_SVC" "$HELPER_BIN" "$HELPER_CONF" \
+           /usr/lib/systemd/system-sleep/thinkpad-e1000e-s0ix
     udevadm control --reload-rules 2>/dev/null || true
-    log "Removed custom TuneD profiles, modprobe.d, and udev rules."
+    command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1 || true
+    sysctl --system >/dev/null 2>&1 || true
+    log "Removed custom profiles, helper script, modprobe.d, sysctl.d, systemd unit, and udev rules."
 
-    if command -v grubby >/dev/null 2>&1; then
-        grubby --update-kernel=ALL --remove-args="pcie_aspm.policy" >/dev/null 2>&1 || true
-        log "Removed pcie_aspm.policy kernel parameter."
+    remove_kernel_arg "pcie_aspm.policy"
+
+    local lpmd_cfg
+    lpmd_cfg="$(detect_lpmd_cfg)"
+    if [[ -n "$lpmd_cfg" && -f "${BACKUP_DIR}/$(basename "$lpmd_cfg")" ]]; then
+        cp -a "${BACKUP_DIR}/$(basename "$lpmd_cfg")" "$lpmd_cfg"
+        command -v systemctl >/dev/null 2>&1 && systemctl restart intel_lpmd.service 2>/dev/null || true
+        log "Restored original ${lpmd_cfg}."
     fi
 
-    if [[ -f "${BACKUP_DIR}/intel_lpmd_config_F6_M170.xml" ]]; then
-        cp -a "${BACKUP_DIR}/intel_lpmd_config_F6_M170.xml" "$LPMD_CFG"
-        systemctl restart intel_lpmd.service 2>/dev/null || true
-        log "Restored original ${LPMD_CFG}."
-    fi
-
-    if [[ -f "${BACKUP_DIR}/disabled_services.txt" ]]; then
+    if command -v systemctl >/dev/null 2>&1 && [[ -f "${BACKUP_DIR}/disabled_services.txt" ]]; then
         while IFS= read -r svc; do
             [[ -n "$svc" ]] || continue
             systemctl enable "$svc" >/dev/null 2>&1 || true
@@ -873,34 +1416,10 @@ revert_tuning() {
         rm -f "${BACKUP_DIR}/thinklmi_orig.txt"
     fi
 
-    # Restore stock 64W RAPL limits and full iGPU RP0 frequencies immediately
-    [[ -w /sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw ]] && echo 64000000 > /sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw 2>/dev/null || true
-    [[ -w /sys/class/powercap/intel-rapl:0/constraint_1_power_limit_uw ]] && echo 64000000 > /sys/class/powercap/intel-rapl:0/constraint_1_power_limit_uw 2>/dev/null || true
-    if [[ -r /sys/class/drm/card1/gt/gt0/rps_RP0_freq_mhz ]]; then
-        local gt0_rp0
-        gt0_rp0="$(cat /sys/class/drm/card1/gt/gt0/rps_RP0_freq_mhz 2>/dev/null || echo 2200)"
-        [[ -w /sys/class/drm/card1/gt/gt0/rps_max_freq_mhz ]] && echo "$gt0_rp0" > /sys/class/drm/card1/gt/gt0/rps_max_freq_mhz 2>/dev/null || true
-        [[ -w /sys/class/drm/card1/gt/gt0/rps_boost_freq_mhz ]] && echo "$gt0_rp0" > /sys/class/drm/card1/gt/gt0/rps_boost_freq_mhz 2>/dev/null || true
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl is-active tuned.service >/dev/null 2>&1 && systemctl restart tuned.service 2>/dev/null || true
+        systemctl is-active tuned-ppd.service >/dev/null 2>&1 && systemctl restart tuned-ppd.service 2>/dev/null || true
     fi
-    if [[ -r /sys/class/drm/card1/gt/gt1/rps_RP0_freq_mhz ]]; then
-        local gt1_rp0
-        gt1_rp0="$(cat /sys/class/drm/card1/gt/gt1/rps_RP0_freq_mhz 2>/dev/null || echo 1300)"
-        [[ -w /sys/class/drm/card1/gt/gt1/rps_max_freq_mhz ]] && echo "$gt1_rp0" > /sys/class/drm/card1/gt/gt1/rps_max_freq_mhz 2>/dev/null || true
-        [[ -w /sys/class/drm/card1/gt/gt1/rps_boost_freq_mhz ]] && echo "$gt1_rp0" > /sys/class/drm/card1/gt/gt1/rps_boost_freq_mhz 2>/dev/null || true
-    fi
-    if [[ -f /run/thinkpad-power-tune.prev_brightness && -w /sys/class/backlight/intel_backlight/brightness ]]; then
-        cat /run/thinkpad-power-tune.prev_brightness > /sys/class/backlight/intel_backlight/brightness 2>/dev/null || true
-        rm -f /run/thinkpad-power-tune.prev_brightness
-    fi
-    if [[ -f /run/thinkpad-power-tune.bt_blocked_by_us && -x "$RFKILL_BIN" ]]; then
-        "$RFKILL_BIN" unblock bluetooth 2>/dev/null || true
-        rm -f /run/thinkpad-power-tune.bt_blocked_by_us
-    fi
-    for tbt_dev in 0000:00:0d.2 0000:00:0d.3; do
-        [[ -w "/sys/bus/pci/devices/${tbt_dev}/power/autosuspend_delay_ms" ]] && echo 15000 > "/sys/bus/pci/devices/${tbt_dev}/power/autosuspend_delay_ms" 2>/dev/null || true
-    done
-
-    systemctl restart tuned.service tuned-ppd.service 2>/dev/null || true
     log "Revert complete! Reboot to fully restore default boot parameters and BIOS state."
 }
 
